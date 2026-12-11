@@ -627,7 +627,7 @@ function bindUI() {
   $('#joinRoom').value = room;
   $('#joinName').value = localStorage.bbName || '';
   $('#joinBtn').onclick = join;
-  $('#joinName').onkeydown = (e) => e.key === 'Enter' && join();
+  $('#joinName').addEventListener('keydown', (e) => { if (e.key === 'Enter') join(); });
 
   document.querySelectorAll('.tabs button').forEach((b) => (b.onclick = () => {
     tab = b.dataset.tab;
