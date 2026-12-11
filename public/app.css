@@ -100,3 +100,7 @@ h3 { margin: 0 0 8px; }
 .steps { text-align: left; margin: 6px 0 12px; padding-left: 0; list-style: none; font-size: 14px; }
 .steps li { padding: 5px 0; border-bottom: 1px solid var(--line); }
 .steps li:last-child { border-bottom: none; }
+
+.name-row { display: flex; gap: 8px; align-items: stretch; margin-top: 4px; }
+.name-row input { margin-top: 0 !important; flex: 1; min-width: 0; }
+.name-row button { font-size: 22px; padding: 0 14px; }

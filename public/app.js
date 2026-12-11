@@ -505,6 +505,10 @@ const COPS = [
   'Shirley Manson is watching. She is disappointed.',
   'Studies* show this song causes permanent taste damage. <span class="small muted">*No studies show this. We just know.</span>',
   'We are cultivating kids who appreciate Garbage, not crap. This is crap.',
+  'Somewhere, a crossing guard just sighed deeply.',
+  'This song has been reported to the Department of Musical Crimes.',
+  'Not on our bike lane.',
+  'Your bike bus has been downgraded to a bike minivan.',
 ];
 const OOPS = ['You\'re right. I\'m sorry.', 'Take it away, officer.', 'I panicked. Remove it.'];
 const ANYWAY = ['Play it anyway (I have chosen violence)', 'I accept that my child will have no taste', 'Overrule. I\'ll answer to Shirley.'];
@@ -650,10 +654,24 @@ function nameProblem(name) {
     'Nice try. Change the name, you boring person. 😑',
     `${CHIEF} saw that. Pick a real name.`,
     'The name literally says to change it.',
+    'Bold strategy. Denied. Hit 🎲 if you\'re out of ideas.',
+    'You had ONE job. It was typing a name.',
+    'Your children are watching you do this.',
   ]);
-  if (BORING.includes(n)) return `"${name}"? Every phone is a phone. Pick something fun and unique, like "Turbo Taco Speaker".`;
+  if (BORING.includes(n)) return pick([
+    `"${name}"? Every phone is a phone. Try something like "${silly()}".`,
+    `"${name}" is not a name, it's a description. How about "${silly()}"?`,
+    `${CHIEF} has rejected "${name}" for crimes against creativity.`,
+    `"${name}"? Yawn. 🥱 The 🎲 button is right there.`,
+  ]);
   return '';
 }
+const ADJ = ['Turbo', 'Disco', 'Thunder', 'Funky', 'Mighty', 'Cosmic', 'Sneaky', 'Electric', 'Spicy', 'Galactic', 'Wobbly',
+  'Supersonic', 'Grumpy', 'Majestic', 'Radical', 'Fuzzy', 'Nuclear', 'Jazzy', 'Rusty', 'Glittery', 'Feral', 'Righteous'];
+const NOUN = ['Taco', 'Badger', 'Noodle', 'Pickle', 'Walrus', 'Llama', 'Burrito', 'Pancake', 'Moose', 'Waffle', 'Narwhal',
+  'Meatball', 'Platypus', 'Donut', 'Yeti', 'Squid', 'Potato', 'Otter', 'Banana', 'Goose', 'Hamster', 'Cactus'];
+const THING = ['Speaker', 'Boombox', 'Blaster', 'Bass Cannon', 'Jukebox', 'Noise Machine', 'Thumper', 'Beat Wagon'];
+const silly = () => `${pick(ADJ)} ${pick(NOUN)} ${pick(THING)}`.slice(0, 30);
 async function join() {
   room = ($('#joinRoom').value.trim() || 'bikebus').toLowerCase().replace(/[^a-z0-9-]/g, '') || 'bikebus';
   const name = $('#joinName').value.trim();
@@ -694,6 +712,7 @@ function bindUI() {
   $('#joinName').addEventListener('focus', (e) => { if (e.target.value === DEFAULT_NAME) setTimeout(() => e.target.select(), 0); });
   $('#joinBtn').onclick = join;
   $('#joinName').addEventListener('keydown', (e) => { if (e.key === 'Enter') join(); });
+  $('#diceBtn').onclick = () => { $('#joinName').value = silly(); };
 
   document.querySelectorAll('.tabs button').forEach((b) => (b.onclick = () => {
     tab = b.dataset.tab;
