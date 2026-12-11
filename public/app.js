@@ -313,6 +313,7 @@ function findChirp(rec, sr, expectedIdx, tpl) {
 }
 
 let calibRunning = false;
+function restorePlaybackSession() { try { if (navigator.audioSession) navigator.audioSession.type = 'playback'; } catch {} }
 async function runCalibration() {
   if (calibRunning) return;
   const ids = [...document.querySelectorAll('#calibPanel input[data-cal]:checked')].map((i) => i.dataset.cal);
@@ -322,6 +323,8 @@ async function runCalibration() {
   let stream, proc, srcNode;
   try {
     panel.querySelector('.calib-msg').textContent = 'Opening microphone…';
+    // iOS: a 'playback' audio session forbids the mic, so switch while we listen.
+    try { if (navigator.audioSession) navigator.audioSession.type = 'play-and-record'; } catch {}
     stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
     await ctx.resume();
     await syncClock(8);
@@ -347,6 +350,7 @@ async function runCalibration() {
     while (serverNow() < last + 1300) await sleep(100);
     proc.disconnect(); srcNode.disconnect();
     stream.getTracks().forEach((t) => t.stop());
+    restorePlaybackSession();
     cmd('calibDone');
 
     panel.querySelector('.calib-msg').textContent = 'Crunching…';
@@ -381,6 +385,7 @@ async function runCalibration() {
     console.error(e);
     panel.querySelector('.calib-msg').textContent = '⚠️ ' + (e.name === 'NotAllowedError' ? 'Microphone permission was denied.' : e.message);
     try { proc?.disconnect(); srcNode?.disconnect(); stream?.getTracks().forEach((t) => t.stop()); } catch {}
+    restorePlaybackSession();
     frozenK = null;
   }
   calibRunning = false;
