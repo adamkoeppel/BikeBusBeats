@@ -82,3 +82,10 @@ h3 { margin: 0 0 8px; }
 
 .toast { position: fixed; left: 50%; bottom: calc(20px + env(safe-area-inset-bottom)); transform: translateX(-50%);
   background: var(--text); color: var(--bg); padding: 10px 16px; border-radius: 12px; font-weight: 600; max-width: 90vw; z-index: 9; }
+
+.modal { position: fixed; inset: 0; background: rgba(0,0,0,.7); display: flex; align-items: center; justify-content: center; z-index: 8; padding: 16px; }
+.modal-card { background: var(--panel); border-radius: 18px; padding: 18px; width: 100%; max-width: 380px; text-align: center; }
+.qr { background: #fff; border-radius: 12px; margin: 10px auto; width: min(80vw, 320px); }
+.qr svg { display: block; width: 100%; height: auto; }
+#inviteUrl { word-break: break-all; margin-bottom: 10px; }
+.row-actions.center { justify-content: center; }

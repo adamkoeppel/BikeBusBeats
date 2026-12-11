@@ -1,0 +1,41 @@
+name: Deploy to Fly.io
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency: fly-deploy
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    env:
+      FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+      APP: ${{ vars.FLY_APP || 'bbbeats' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check for Fly token
+        run: |
+          if [ -z "$FLY_API_TOKEN" ]; then
+            echo "::error::Add a repository secret named FLY_API_TOKEN (see README, 'Deploy to Fly.io')."
+            exit 1
+          fi
+
+      - uses: superfly/flyctl-actions/setup-flyctl@master
+
+      - name: Create the app and its storage (first run only)
+        run: |
+          REGION=$(sed -n 's/^primary_region *= *"\([a-z]*\)".*/\1/p' fly.toml)
+          if ! flyctl status --app "$APP" >/dev/null 2>&1; then
+            flyctl apps create "$APP" --org personal
+          fi
+          if ! flyctl volumes list --app "$APP" | grep -q bbbeats_data; then
+            flyctl volumes create bbbeats_data --app "$APP" --region "$REGION" --size 3 --yes
+          fi
+
+      - name: Deploy
+        run: flyctl deploy --remote-only --ha=false --app "$APP"
+
+      - name: Done
+        run: echo "::notice::BBBeats is live at https://$APP.fly.dev"

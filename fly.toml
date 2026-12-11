@@ -1,0 +1,25 @@
+# Fly.io config. The GitHub Action in .github/workflows/fly-deploy.yml uses this.
+# The app name below is overridden by the FLY_APP repository variable, if set.
+app = "bbbeats"
+primary_region = "sjc"   # San Jose. Pick the region closest to your school: https://fly.io/docs/reference/regions/
+
+[env]
+  PORT = "8080"
+  DATA_DIR = "/data"
+
+# Songs, the library and the queue live here and survive restarts and redeploys.
+[mounts]
+  source = "bbbeats_data"
+  destination = "/data"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  # Sleeps when nobody is connected (nearly free), wakes in a few seconds when someone opens the link.
+  auto_stop_machines = "stop"
+  auto_start_machines = true
+  min_machines_running = 0
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "256mb"

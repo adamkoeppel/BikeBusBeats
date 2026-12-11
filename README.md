@@ -13,7 +13,7 @@ Plays the same music on many phones, each connected to its own Bluetooth speaker
 
 ## Using it on Friday
 
-1. Everyone opens the link (e.g. `https://your-host/#bikebus`), connects their phone to its Bluetooth speaker, and taps **Join**. Give each phone a name like "Sam's red speaker".
+1. One person taps **📱 Invite** and everyone scans the QR code (or opens `https://bbbeats.fly.dev/#bikebus`), connects their phone to its Bluetooth speaker, and taps **Join**. Give each phone a name like "Sam's red speaker".
 2. **Line up the speakers** (Speakers tab): put all the speakers together, turn them up, and have a parent whose phone is *not* connected to a speaker tap **Auto-sync with microphone → Start**. It takes about 10 seconds. Run it a second time; every number should be close to 0.
 3. Press ▶. Keep screens on: the app asks the phone to stay awake, but locking the phone stops its audio.
 
@@ -39,12 +39,25 @@ Local test:
 ```bash
 node server.js          # http://localhost:8080
 ```
-To try it with real phones from a laptop: `npx cloudflared tunnel --url http://localhost:8080` gives you a temporary https link.
+To try it with real phones from a laptop before deploying: `npx cloudflared tunnel --url http://localhost:8080` gives you a temporary https link.
 
-Hosting (pick one; the songs live in `DATA_DIR`, so give it a persistent disk):
-* **Fly.io**: `fly launch` (uses the Dockerfile), then `fly volumes create data --size 3` and mount it at `/data`.
-* **Render / Railway**: deploy as a Docker web service and attach a persistent disk at `/data`.
-* Any small VPS or a Raspberry Pi: `PORT=8080 DATA_DIR=/var/lib/bikebus node server.js` behind Caddy, which sets up HTTPS for you.
+### Deploy to Fly.io (works from your phone)
+
+Fly.io runs it for roughly $1–2/month: a 3 GB disk for the songs, and the server sleeps when nobody's connected. Every push to `main` redeploys automatically.
+
+1. Sign up at **fly.io** (it asks for a card).
+2. On fly.io, open **Account → Access Tokens** (fly.io/user/personal_access_tokens), create a token and copy it.
+3. In this GitHub repo: **Settings → Secrets and variables → Actions → New repository secret**. Name it `FLY_API_TOKEN` and paste the token.
+4. Go to **Actions → Deploy to Fly.io → Run workflow**. The first run creates the app and its disk, then deploys (about 2–3 min).
+5. Open **https://bbbeats.fly.dev** and tap **📱 Invite** to show the join QR code.
+
+If the name `bbbeats` is taken, the first run fails at "Create the app". Add a repository **variable** (same Settings page, Variables tab) named `FLY_APP` with another name such as `bbbeats-yourschool`, and run it again. The link becomes `https://<that name>.fly.dev`.
+
+Want a different region? Edit `primary_region` in `fly.toml` *before* the first run.
+
+### Other hosting
+
+Run it on any small VPS or a Raspberry Pi with `PORT=8080 DATA_DIR=/var/lib/bbbeats node server.js` behind Caddy, which sets up HTTPS for you.
 
 Anyone with the link can control the music. Keep the link within the bike-bus parents.
 

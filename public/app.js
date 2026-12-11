@@ -579,10 +579,20 @@ function bindUI() {
     const r = e.currentTarget.getBoundingClientRect();
     cmd('seek', { pos: ((e.clientX - r.left) / r.width) * item.duration });
   };
-  $('#shareBtn').onclick = async () => {
-    const url = location.origin + '/#' + room;
-    try { if (navigator.share) await navigator.share({ title: 'BBBeats', text: 'Join the bike bus music:', url }); else { await navigator.clipboard.writeText(url); toast('Link copied!'); } } catch {}
+  const inviteUrl = () => location.origin + '/#' + room;
+  $('#shareBtn').onclick = () => {
+    const url = inviteUrl();
+    const qr = qrcode(0, 'M'); qr.addData(url); qr.make();
+    $('#qr').innerHTML = qr.createSvgTag({ cellSize: 8, margin: 16, scalable: true, alt: 'QR code to join ' + room });
+    $('#inviteRoom').textContent = '“' + room + '”';
+    $('#inviteUrl').textContent = url;
+    $('#shareLinkBtn').classList.toggle('hidden', !navigator.share);
+    $('#invite').classList.remove('hidden');
   };
+  $('#shareLinkBtn').onclick = () => navigator.share({ title: 'BBBeats', text: 'Join the bike bus music:', url: inviteUrl() }).catch(() => {});
+  $('#copyLinkBtn').onclick = async () => { try { await navigator.clipboard.writeText(inviteUrl()); toast('Link copied!'); } catch { toast(inviteUrl(), 5000); } };
+  $('#closeInviteBtn').onclick = () => $('#invite').classList.add('hidden');
+  $('#invite').onclick = (e) => { if (e.target.id === 'invite') $('#invite').classList.add('hidden'); };
 
   $('#queueList').onclick = (e) => {
     const t = e.target.closest('[data-play],[data-up],[data-rm]'); if (!t) return;

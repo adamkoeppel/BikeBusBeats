@@ -33,7 +33,7 @@
       <b id="roomName"></b>
       <span class="muted small" id="peopleCount"></span>
     </div>
-    <button id="shareBtn" class="ghost small">Invite</button>
+    <button id="shareBtn" class="ghost small">📱 Invite</button>
   </header>
 
   <div class="now">
@@ -112,7 +112,22 @@
   </div>
 </section>
 
+<!-- Invite: QR code to scan -->
+<div id="invite" class="modal hidden">
+  <div class="modal-card">
+    <h3>Scan to join <span id="inviteRoom"></span></h3>
+    <div id="qr" class="qr"></div>
+    <div class="small muted" id="inviteUrl"></div>
+    <div class="row-actions center">
+      <button id="shareLinkBtn" class="primary">Share link</button>
+      <button id="copyLinkBtn">Copy</button>
+      <button id="closeInviteBtn" class="ghost">Close</button>
+    </div>
+  </div>
+</div>
+
 <div id="toast" class="toast hidden"></div>
+<script src="/vendor/qrcode.js"></script>
 <script src="/app.js"></script>
 </body>
 </html>
