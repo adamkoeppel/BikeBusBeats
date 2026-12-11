@@ -366,12 +366,17 @@ async function runCalibration() {
       if (r && r.snr > 8) (per[s.deviceId] ||= []).push(r.lagMs);
     }
     frozenK = null;
-    // trust a speaker only if both rounds found it at (nearly) the same time
+    // Trust a speaker only if at least 3 of its 5 chirps agree (within 8 ms of their median).
+    // Chirps drowned out by a car, a shout or an echo are thrown away.
+    const heardOf = {};
     for (const id of Object.keys(per)) {
-      const v = per[id];
-      if (v.length < 2 || Math.max(...v) - Math.min(...v) > 12) delete per[id];
+      const m = median(per[id]);
+      const good = per[id].filter((x) => Math.abs(x - m) <= 8);
+      heardOf[id] = good.length;
+      if (good.length >= 3) per[id] = good; else delete per[id];
     }
     console.log('calibration lags', per);
+    const rounds = cal.slots.filter((s) => s.deviceId === deviceId).length;
     const lag = Object.fromEntries(Object.keys(per).map((id) => [id, median(per[id])]));
     // Line everyone up to TRUE time using this phone's own speaker (whose delay the phone knows) as the
     // reference, so phones playing on their own speakers match too. Without it, fall back to the
@@ -388,8 +393,9 @@ async function runCalibration() {
       : hasRef ? '✅ Done! Lined up to this phone\'s speaker, so phone speakers match too. Run again to double-check (numbers near 0).'
       : '✅ Speakers lined up with each other, but this phone\'s reference chirp wasn\'t heard, so phones playing on their own speakers may not match. Turn this phone\'s volume up and run again.';
     panel.querySelector('.calib-res').innerHTML = ids.map((id) => lag[id] === undefined
-      ? `<div class="calib-row"><span>${name(id)}</span><span class="bad">not heard</span></div>`
-      : `<div class="calib-row"><span>${name(id)}</span><span class="${Math.abs(lag[id] - ref) < 15 ? 'ok' : ''}">${lag[id] - ref > 0 ? 'was late' : 'was early'} ${Math.abs(Math.round(lag[id] - ref))} ms → delay ${trims[id]} ms</span></div>`).join('');
+      ? `<div class="calib-row"><span>${name(id)}</span><span class="bad">not heard (${heardOf[id] || 0}/${rounds} chirps)</span></div>`
+      : `<div class="calib-row"><span>${name(id)} <span class="muted">${heardOf[id]}/${rounds}</span></span><span class="${Math.abs(lag[id] - ref) < 15 ? 'ok' : ''}">${lag[id] - ref > 0 ? 'was late' : 'was early'} ${Math.abs(Math.round(lag[id] - ref))} ms → delay ${trims[id]} ms</span></div>`).join('')
+      + (hasRef ? `<div class="calib-row"><span>📍 This phone (reference) <span class="muted">${heardOf[deviceId]}/${rounds}</span></span><span class="ok">reference</span></div>` : '');
   } catch (e) {
     console.error(e);
     panel.querySelector('.calib-msg').textContent = '⚠️ ' + (e.name === 'NotAllowedError' ? 'Microphone permission was denied.' : e.message);
@@ -820,7 +826,7 @@ function bindUI() {
     unlockAudio();
     const panel = $('#calibPanel');
     if (!panel.classList.contains('hidden')) return panel.classList.add('hidden');
-    panel.innerHTML = '<p class="small"><b>Which speakers?</b></p><div class="calib-list"></div><button id="calibGo" class="primary">Start (chirps take ~10 s)</button><p class="calib-msg small"></p><div class="calib-res"></div>';
+    panel.innerHTML = '<p class="small"><b>Which speakers?</b></p><div class="calib-list"></div><button id="calibGo" class="primary">Start (about 6 s per speaker)</button><p class="calib-msg small"></p><div class="calib-res"></div>';
     delete panel.dataset.init;
     panel.classList.remove('hidden');
     render.speakers();

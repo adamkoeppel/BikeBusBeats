@@ -262,7 +262,7 @@ const commands = {
     if (!ids.length) return;
     commands.pause(r);
     r.test = null;
-    const SPACING = 1000, ROUNDS = 2;
+    const SPACING = 1000, ROUNDS = 5; // 5 chirps each; 3 that agree are enough (see client)
     const startAt = now() + 2500;
     // Irregular spacing so periodic background noise can't masquerade as a chirp in both rounds.
     const slots = []; let t = startAt;
