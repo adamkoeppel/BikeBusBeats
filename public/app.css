@@ -89,3 +89,10 @@ h3 { margin: 0 0 8px; }
 .qr svg { display: block; width: 100%; height: auto; }
 #inviteUrl { word-break: break-all; margin-bottom: 10px; }
 .row-actions.center { justify-content: center; }
+
+.sheet-btns { display: flex; flex-direction: column; gap: 8px; margin-top: 12px; }
+.sheet-btns button { width: 100%; padding: 13px; }
+#sheetBody p { margin: 8px 0; }
+.badge.kids { color: #fff; background: #b91c1c; font-weight: 700; }
+.badge.prob { color: #1a1a1a; background: var(--accent); font-weight: 700; }
+.list li .t .badge { vertical-align: middle; margin-left: 4px; }

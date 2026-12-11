@@ -64,6 +64,7 @@ function getRoom(code) {
     code,
     queue: saved?.queue || [], // [{uid, trackId}]
     loop: saved?.loop ?? true,
+    tastePolice: saved?.tastePolice ?? true,
     playback: saved?.playback || { status: 'stopped', index: 0, startAt: 0, pos: 0 },
     devices: saved?.devices || {}, // id -> {name, trim, enabled}
     test: null, // {startAt} metronome
@@ -80,7 +81,7 @@ function getRoom(code) {
 
 function persist(r) {
   writeJSONSoon(path.join(ROOMS, r.code + '.json'), {
-    queue: r.queue, loop: r.loop, playback: r.playback, devices: r.devices,
+    queue: r.queue, loop: r.loop, tastePolice: r.tastePolice, playback: r.playback, devices: r.devices,
   });
 }
 
@@ -98,6 +99,7 @@ function publicState(r) {
     room: r.code,
     queue: r.queue.map((q) => ({ uid: q.uid, ...trackInfo(q.trackId) })),
     loop: r.loop,
+    tastePolice: r.tastePolice,
     playback: r.playback,
     test: r.test,
     calib: r.calib,
@@ -106,9 +108,30 @@ function publicState(r) {
       .sort((a, b) => (b.online - a.online) || a.name.localeCompare(b.name)),
   };
 }
+// ---------- the Taste Police ----------
+// Flags kids' music by genre tag, known artists and a few titles. Remixes get probation, and
+// anyone can pardon a song (it slaps) or report one that slipped through.
+const KIDS_ARTISTS = [
+  'kidz bop', 'cocomelon', 'pinkfong', 'baby shark', 'super simple songs', 'the wiggles', 'wiggles',
+  'little baby bum', 'blippi', 'barney', 'daniel tiger', 'laurie berkner', 'the laurie berkner band',
+  'caspar babypants', 'raffi', 'the kiboomers', 'cartoon', 'chuchu tv', 'bounce patrol', 'hey duggee',
+  'imagine dragons', // by executive order
+];
+const KIDS_TITLES = ['baby shark', 'wheels on the bus', 'spooky scary skeletons', 'let it go', 'what does the fox say',
+  'gummy bear', 'cha cha slide', 'old macdonald', 'twinkle twinkle', 'if you\'re happy and you know it', 'chicken dance'];
+function verdict(t) {
+  if (t.verdict === 'pardoned') return 'pardoned';
+  const text = (t.title + ' ' + t.artist).toLowerCase();
+  const kids = t.verdict === 'flagged' ||
+    /child|kids|nursery|lullab|famil(y|ies) music|toddler/i.test(t.genre || '') ||
+    KIDS_ARTISTS.some((a) => (t.artist || '').toLowerCase().includes(a)) ||
+    KIDS_TITLES.some((k) => text.includes(k));
+  if (!kids) return '';
+  return t.verdict !== 'flagged' && /\bremix|\bedit\b|\bbootleg|\bmashup|\bflip\b/i.test(t.title) ? 'probation' : 'kids';
+}
 function trackInfo(id) {
   const t = library[id];
-  return t ? { trackId: id, title: t.title, artist: t.artist, duration: t.duration, url: '/media/' + t.file }
+  return t ? { trackId: id, title: t.title, artist: t.artist, duration: t.duration, url: '/media/' + t.file, verdict: verdict(t) }
     : { trackId: id, title: '(missing song)', artist: '', duration: 0, url: '' };
 }
 
@@ -214,6 +237,7 @@ const commands = {
     else r.playback.pos = pos;
   },
   loop(r, { on }) { r.loop = !!on; },
+  police(r, { on }) { r.tastePolice = !!on; },
   duration(r, { trackId, duration }) {
     const t = library[trackId];
     if (t && !t.duration && duration > 0) { t.duration = Number(duration); saveLibrary(); scheduleAdvance(r); }
@@ -339,7 +363,7 @@ const server = http.createServer(async (req, res) => {
       const list = Object.values(library)
         .filter((t) => words.every((w) => (t.title + ' ' + t.artist).toLowerCase().includes(w)))
         .sort((a, b) => (a.artist + a.title).localeCompare(b.artist + b.title))
-        .map((t) => ({ id: t.id, title: t.title, artist: t.artist, duration: t.duration }));
+        .map((t) => ({ id: t.id, title: t.title, artist: t.artist, duration: t.duration, genre: t.genre || '', verdict: verdict(t) }));
       return send(res, 200, list);
     }
 
@@ -358,11 +382,12 @@ const server = http.createServer(async (req, res) => {
           id, file, size: buf.length, addedAt: Date.now(),
           title: clean(decodeURIComponent(req.headers['x-title'] || ''), 120) || path.basename(name, ext),
           artist: clean(decodeURIComponent(req.headers['x-artist'] || ''), 120),
+          genre: clean(decodeURIComponent(req.headers['x-genre'] || ''), 60),
           duration: Number(req.headers['x-duration']) || 0,
         };
         saveLibrary();
       }
-      return send(res, 200, { id, ...library[id] });
+      return send(res, 200, { id, ...library[id], verdict: verdict(library[id]) });
     }
 
     if (p === '/api/library/edit' && req.method === 'POST') {
@@ -380,6 +405,7 @@ const server = http.createServer(async (req, res) => {
       } else {
         if (body.title !== undefined) t.title = clean(body.title, 120) || t.title;
         if (body.artist !== undefined) t.artist = clean(body.artist, 120);
+        if (body.verdict !== undefined) { if (body.verdict === 'pardoned' || body.verdict === 'flagged') t.verdict = body.verdict; else delete t.verdict; }
       }
       saveLibrary();
       for (const r of rooms.values()) if (r.clients.size) broadcast(r);

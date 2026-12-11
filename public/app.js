@@ -369,6 +369,7 @@ async function readTags(file) {
   if (m) { out.artist = m[1]; out.title = m[2]; } else out.title = file.name.replace(/\.[^.]+$/, '');
   try {
     const b = new Uint8Array(await file.slice(0, 256 * 1024).arrayBuffer());
+    if (b[4] === 0x66 && b[5] === 0x74 && b[6] === 0x79 && b[7] === 0x70) return Object.assign(out, await readMp4Tags(file)); // "ftyp"
     if (b[0] !== 0x49 || b[1] !== 0x44 || b[2] !== 0x33) return out; // "ID3"
     const ver = b[3], end = Math.min(b.length, 10 + readSyncsafe(b, 6));
     let i = 10;
@@ -377,15 +378,39 @@ async function readTags(file) {
       const id = String.fromCharCode(b[i], b[i + 1], b[i + 2], b[i + 3]);
       if (!/^[A-Z0-9]{4}$/.test(id)) break;
       const size = ver === 4 ? readSyncsafe(b, i + 4) : (b[i + 4] << 24 | b[i + 5] << 16 | b[i + 6] << 8 | b[i + 7]) >>> 0;
-      if (id === 'TIT2' || id === 'TPE1') {
+      if (id === 'TIT2' || id === 'TPE1' || id === 'TCON') {
         const enc = b[i + 10], body = b.subarray(i + 11, i + 10 + size);
         const dec = new TextDecoder(enc === 0 ? 'latin1' : enc === 3 ? 'utf-8' : enc === 2 ? 'utf-16be' : 'utf-16');
         const txt = dec.decode(body).replace(/\u0000+$/g, '').split('\u0000')[0].trim();
-        if (txt) out[id === 'TIT2' ? 'title' : 'artist'] = txt;
+        if (txt) out[{ TIT2: 'title', TPE1: 'artist', TCON: 'genre' }[id]] = txt.replace(/^\(\d+\)/, '').trim() || txt;
       }
       i += 10 + size;
     }
   } catch {}
+  return out;
+}
+// iTunes-style M4A tags live in moov > udta > meta > ilst
+async function readMp4Tags(file) {
+  const out = {};
+  const b = new Uint8Array(await file.arrayBuffer()), v = new DataView(b.buffer);
+  const type = (i) => String.fromCharCode(b[i], b[i + 1], b[i + 2], b[i + 3]);
+  const walk = (start, end, depth) => {
+    for (let i = start; i + 8 <= end && depth < 6;) {
+      let size = v.getUint32(i), t = type(i + 4);
+      if (size === 1) size = Number(v.getBigUint64(i + 8)); else if (size === 0) size = end - i;
+      if (size < 8) break;
+      if (t === 'moov' || t === 'udta' || t === 'ilst') walk(i + 8, i + size, depth + 1);
+      else if (t === 'meta') walk(i + 12, i + size, depth + 1);
+      else if (t === '\u00a9nam' || t === '\u00a9ART' || t === '\u00a9gen') {
+        if (type(i + 12) === 'data') {
+          const txt = new TextDecoder('utf-8').decode(b.subarray(i + 24, i + size)).trim();
+          if (txt) out[{ '\u00a9nam': 'title', '\u00a9ART': 'artist', '\u00a9gen': 'genre' }[t]] = txt;
+        }
+      }
+      i += size;
+    }
+  };
+  try { walk(0, b.length, 0); } catch {}
   return out;
 }
 function getDuration(file) {
@@ -403,6 +428,7 @@ function uploadOne(file, meta, onProgress) {
     x.setRequestHeader('x-filename', encodeURIComponent(file.name));
     x.setRequestHeader('x-title', encodeURIComponent(meta.title || ''));
     x.setRequestHeader('x-artist', encodeURIComponent(meta.artist || ''));
+    x.setRequestHeader('x-genre', encodeURIComponent(meta.genre || ''));
     x.setRequestHeader('x-duration', String(meta.duration || 0));
     x.upload.onprogress = (e) => e.lengthComputable && onProgress(e.loaded / e.total);
     x.onload = () => (x.status === 200 ? resolve(JSON.parse(x.responseText)) : reject(new Error(JSON.parse(x.responseText || '{}').error || 'upload failed')));
@@ -411,20 +437,58 @@ function uploadOne(file, meta, onProgress) {
   });
 }
 async function uploadFiles(files) {
-  const status = $('#uploadStatus'), ids = [];
+  const status = $('#uploadStatus'), added = [];
   let n = 0;
   for (const f of files) {
     n++;
     try {
       const meta = await readTags(f); meta.duration = await getDuration(f);
       const t = await uploadOne(f, meta, (p) => { status.textContent = `Uploading ${n}/${files.length}: ${meta.title} ${Math.round(p * 100)}%`; });
-      ids.push(t.id);
+      added.push(t);
     } catch (e) { toast(f.name + ': ' + e.message, 4000); }
   }
-  status.textContent = ids.length ? `✅ Added ${ids.length} song${ids.length > 1 ? 's' : ''} to the list` : '';
-  if (ids.length) await cmd('add', { trackIds: ids });
-  loadLibrary();
+  status.textContent = added.length ? `✅ Uploaded ${added.length} song${added.length > 1 ? 's' : ''}` : '';
+  await loadLibrary();
+  if (added.length) await addTracks(added);
 }
+
+// ===================================================================== the Taste Police
+const sheet = (title, html, buttons) => new Promise((resolve) => {
+  $('#sheetTitle').innerHTML = title; $('#sheetBody').innerHTML = html;
+  $('#sheetBtns').innerHTML = buttons.map((b, i) => `<button data-i="${i}" class="${b.cls || ''}">${b.label}</button>`).join('');
+  const m = $('#sheet'); m.classList.remove('hidden');
+  const close = (v) => { m.classList.add('hidden'); m.onclick = null; resolve(v); };
+  m.onclick = (e) => { const b = e.target.closest('[data-i]'); if (b) close(buttons[b.dataset.i].value); else if (e.target === m) close(null); };
+});
+const pick = (a) => a[Math.floor(Math.random() * a.length)];
+const COPS = [
+  'Step away from the kids\' music. Slowly.',
+  'This song has been flagged as <b>Kids Music™</b>. Prolonged exposure produces adults who think Imagine Dragons is "kind of edgy."',
+  'Your child deserves Talking Heads. Your child deserves the Clash. Your child does <i>not</i> deserve this.',
+  'Every time this plays, a 90s alt-rock band loses its wings.',
+  'Shirley Manson is watching. She is disappointed.',
+  'Studies* show this song causes permanent taste damage. <span class="small muted">*No studies show this. We just know.</span>',
+  'We are cultivating kids who appreciate Garbage, not crap. This is crap.',
+];
+const OOPS = ['You\'re right. I\'m sorry.', 'Take it away, officer.', 'I panicked. Remove it.'];
+const ANYWAY = ['Play it anyway (I have chosen violence)', 'I accept that my child will have no taste', 'Overrule. I\'ll answer to Shirley.'];
+const bad = (t) => state?.tastePolice && t.verdict === 'kids';
+async function addTracks(list) {
+  const flagged = list.filter(bad), ok = list.filter((t) => !bad(t));
+  let go = ok;
+  if (flagged.length) {
+    const names = flagged.slice(0, 4).map((t) => `“${esc(t.title)}”`).join(', ') + (flagged.length > 4 ? ` and ${flagged.length - 4} more` : '');
+    const yes = await sheet('🚨 TASTE POLICE 🚨', `<p>${pick(COPS)}</p><p class="small muted">Flagged: ${names}</p>`,
+      [{ label: pick(OOPS), cls: 'primary', value: false }, { label: pick(ANYWAY), cls: 'danger ghost', value: true }]);
+    if (yes) { go = list; toast('Fine. It\'s on your conscience. 🫡', 3000); }
+    else if (flagged.length) toast(`🚔 Confiscated ${flagged.length} song${flagged.length > 1 ? 's' : ''}.`);
+  }
+  if (!go.length) return;
+  await cmd('add', { trackIds: go.map((t) => t.id || t.trackId) });
+  const prob = go.filter((t) => t.verdict === 'probation').length;
+  toast(prob && state?.tastePolice ? '🎧 Remix detected. Released on probation.' : go.length > 1 ? `Added ${go.length} songs` : 'Added to the list');
+}
+const badge = (v) => !state?.tastePolice ? '' : v === 'kids' ? '<span class="badge kids">🚨 kids</span>' : v === 'probation' ? '<span class="badge prob">🎧 probation</span>' : v === 'pardoned' ? '<span class="badge on">🏛 pardoned</span>' : '';
 
 // ===================================================================== UI
 let tab = 'queue', library = [];
@@ -464,10 +528,11 @@ const render = {
   queue() {
     const q = state.queue, cur = state.playback.index;
     $('#loopChk').checked = state.loop;
+    $('#policeChk').checked = state.tastePolice;
     $('#queueEmpty').classList.toggle('hidden', q.length > 0);
     $('#queueList').innerHTML = q.map((t, i) => `
       <li class="${i === cur ? 'cur' : ''}" data-uid="${t.uid}">
-        <div class="meta" data-play="${i}"><div class="t">${esc(t.title)}</div><div class="a">${esc(t.artist)} ${t.duration ? '· ' + fmt(t.duration) : ''}</div></div>
+        <div class="meta" data-play="${i}"><div class="t">${esc(t.title)} ${badge(t.verdict)}</div><div class="a">${esc(t.artist)} ${t.duration ? '· ' + fmt(t.duration) : ''}</div></div>
         <button data-up="${i}" ${i === 0 ? 'disabled' : ''} aria-label="Move up">↑</button>
         <button data-rm="${t.uid}" aria-label="Remove">✕</button>
       </li>`).join('');
@@ -476,7 +541,7 @@ const render = {
     $('#libEmpty').classList.toggle('hidden', library.length > 0);
     const inQueue = new Set(state?.queue.map((t) => t.trackId));
     $('#libList').innerHTML = library.map((t) => `
-      <li><div class="meta" data-add="${t.id}"><div class="t">${esc(t.title)}</div><div class="a">${esc(t.artist)} ${t.duration ? '· ' + fmt(t.duration) : ''}</div></div>
+      <li><div class="meta" data-add="${t.id}"><div class="t">${esc(t.title)} ${badge(t.verdict)}</div><div class="a">${esc(t.artist)} ${t.duration ? '· ' + fmt(t.duration) : ''}</div></div>
       ${inQueue.has(t.id) ? '<span class="badge on">in list</span>' : ''}
       <button data-add="${t.id}" aria-label="Add">＋</button>
       <button data-edit="${t.id}" aria-label="Edit">✎</button></li>`).join('');
@@ -608,18 +673,39 @@ function bindUI() {
   let searchT;
   $('#searchBox').oninput = () => { clearTimeout(searchT); searchT = setTimeout(loadLibrary, 200); };
   $('#fileInput').onchange = (e) => { const f = [...e.target.files]; e.target.value = ''; if (f.length) uploadFiles(f); };
-  $('#addAllBtn').onclick = () => library.length && cmd('add', { trackIds: library.map((t) => t.id) }).then(() => toast(`Added ${library.length} songs`));
+  $('#addAllBtn').onclick = () => library.length && addTracks(library);
+  $('#policeChk').onchange = async (e) => {
+    if (!e.target.checked) {
+      const sure = await sheet('Fire the Taste Police?', '<p>Without them, there is nothing standing between these children and a Kidz Bop cover of an Imagine Dragons song.</p>',
+        [{ label: 'Keep them on duty', cls: 'primary', value: false }, { label: 'Yes. Let chaos reign.', cls: 'danger ghost', value: true }]);
+      if (!sure) { e.target.checked = true; return; }
+      toast('The Taste Police have left the building. God help you.', 3500);
+    } else toast('🚨 Taste Police on duty.');
+    cmd('police', { on: e.target.checked });
+    render.library();
+  };
   $('#libList').onclick = async (e) => {
     const t = e.target.closest('[data-add],[data-edit]'); if (!t) return;
-    if (t.dataset.add) { await cmd('add', { trackIds: [t.dataset.add] }); toast('Added to the list'); return; }
+    if (t.dataset.add) return addTracks([library.find((s) => s.id === t.dataset.add)]);
     const song = library.find((s) => s.id === t.dataset.edit);
-    const title = prompt('Song title (leave empty and press OK to DELETE this song)', song.title);
-    if (title === null) return;
-    if (title.trim() === '') { if (confirm('Delete "' + song.title + '" for everyone?')) await fetch('/api/library/edit', { method: 'POST', body: JSON.stringify({ id: song.id, delete: true }) }); }
-    else {
+    const edit = (body) => fetch('/api/library/edit', { method: 'POST', body: JSON.stringify({ id: song.id, ...body }) });
+    const v = song.verdict;
+    const act = await sheet(esc(song.title), `<p class="small muted">${esc(song.artist)}${song.genre ? ' · ' + esc(song.genre) : ''}</p>`, [
+      { label: '✏️ Rename', value: 'rename' },
+      ...(v === 'kids' || v === 'probation' ? [{ label: '🏛 Pardon it (this one slaps)', value: 'pardon' }] : []),
+      ...(v === 'pardoned' ? [{ label: '⚖️ Revoke pardon', value: 'clear' }] : []),
+      ...(v === '' ? [{ label: '🚩 Report as kids music', value: 'flag' }] : []),
+      { label: '🗑 Delete for everyone', cls: 'danger ghost', value: 'delete' },
+      { label: 'Cancel', cls: 'ghost', value: null },
+    ]);
+    if (act === 'rename') {
+      const title = prompt('Song title', song.title); if (title === null) return;
       const artist = prompt('Artist', song.artist); if (artist === null) return;
-      await fetch('/api/library/edit', { method: 'POST', body: JSON.stringify({ id: song.id, title, artist }) });
-    }
+      await edit({ title, artist });
+    } else if (act === 'pardon') { await edit({ verdict: 'pardoned' }); toast('🏛 Full pardon granted. Go forth and slap.'); }
+    else if (act === 'flag') { await edit({ verdict: 'flagged' }); toast('🚩 Reported. The Taste Police thank you for your service.'); }
+    else if (act === 'clear') { await edit({ verdict: '' }); toast('⚖️ Pardon revoked.'); }
+    else if (act === 'delete') { if (confirm('Delete "' + song.title + '" for everyone?')) await edit({ delete: true }); }
     loadLibrary();
   };
 

@@ -74,6 +74,7 @@
     <div class="row-actions">
       <label class="button primary small">⬆ Upload songs<input id="fileInput" type="file" accept="audio/*,.mp3,.m4a,.aac,.wav,.ogg,.flac,.opus" multiple hidden></label>
       <button id="addAllBtn" class="ghost small">Add all shown</button>
+      <label class="small toggle"><input type="checkbox" id="policeChk"> 🚨 Taste Police</label>
     </div>
     <div id="uploadStatus" class="small"></div>
     <ul id="libList" class="list"></ul>
@@ -123,6 +124,15 @@
       <button id="copyLinkBtn">Copy</button>
       <button id="closeInviteBtn" class="ghost">Close</button>
     </div>
+  </div>
+</div>
+
+<!-- General-purpose popup (Taste Police, song menu) -->
+<div id="sheet" class="modal hidden">
+  <div class="modal-card">
+    <h3 id="sheetTitle"></h3>
+    <div id="sheetBody"></div>
+    <div id="sheetBtns" class="sheet-btns"></div>
   </div>
 </div>
 
