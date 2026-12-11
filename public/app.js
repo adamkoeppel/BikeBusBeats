@@ -1,0 +1,655 @@
+// BBBeats client: clock sync, sample-accurate scheduled playback, mic auto-calibration, UI.
+'use strict';
+
+// ===================================================================== utils
+const $ = (s, el = document) => el.querySelector(s);
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const fmt = (s) => { s = Math.max(0, Math.floor(s || 0)); return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0'); };
+const rid = () => Math.random().toString(36).slice(2, 10) + Math.random().toString(36).slice(2, 10);
+const median = (a) => { if (!a.length) return 0; const b = [...a].sort((x, y) => x - y); const m = b.length >> 1; return b.length % 2 ? b[m] : (b[m - 1] + b[m]) / 2; };
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+let toastTimer;
+function toast(msg, ms = 2500) {
+  const t = $('#toast'); t.textContent = msg; t.classList.remove('hidden');
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => t.classList.add('hidden'), ms);
+}
+
+// ===================================================================== identity
+const deviceId = localStorage.bbId || (localStorage.bbId = rid());
+let room = decodeURIComponent(location.hash.slice(1)) || localStorage.bbRoom || 'bikebus';
+let state = null; // latest server state
+let joined = false;
+const me = () => state?.devices.find((d) => d.id === deviceId) || { trim: 0, enabled: true, name: '' };
+
+async function cmd(action, data = {}) {
+  const r = await fetch('/api/cmd', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ room, device: deviceId, action, ...data }),
+  });
+  if (!r.ok) toast('Hmm, that didn\'t work (' + r.status + ')');
+  return r.json().catch(() => ({}));
+}
+
+// ===================================================================== clock sync
+// serverNow() ≈ the server's clock, in ms. Best-of-N round trips (lowest RTT wins).
+const clock = { offset: 0, rtt: Infinity, samples: [], ok: false };
+async function syncClock(n = 6) {
+  for (let i = 0; i < n; i++) {
+    try {
+      const t0 = performance.now();
+      const res = await fetch('/api/time', { cache: 'no-store' });
+      const { t } = await res.json();
+      const t1 = performance.now();
+      clock.samples.push({ rtt: t1 - t0, off: t - (t0 + t1) / 2, at: t1 });
+    } catch { /* offline for a moment */ }
+    await sleep(40);
+  }
+  const cutoff = performance.now() - 180000; // only trust the last 3 min (clocks drift slowly)
+  clock.samples = clock.samples.filter((s) => s.at > cutoff).slice(-40);
+  if (!clock.samples.length) return;
+  const best = clock.samples.reduce((a, b) => (b.rtt < a.rtt ? b : a));
+  clock.offset = best.off; clock.rtt = best.rtt; clock.ok = true;
+}
+const serverNow = () => performance.now() + clock.offset;
+
+// ===================================================================== audio engine
+let ctx = null, master = null;
+function audioCtx() {
+  if (!ctx) {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    ctx = new AC({ latencyHint: 'playback' });
+    master = ctx.createGain(); master.connect(ctx.destination);
+  }
+  return ctx;
+}
+
+// A silent looping <audio> element keeps iOS in "media playback" mode (plays even with the mute switch on).
+function silentWavUrl(seconds = 1, sr = 8000) {
+  const n = seconds * sr, b = new ArrayBuffer(44 + n * 2), v = new DataView(b);
+  const w = (o, s) => [...s].forEach((c, i) => v.setUint8(o + i, c.charCodeAt(0)));
+  w(0, 'RIFF'); v.setUint32(4, 36 + n * 2, true); w(8, 'WAVEfmt '); v.setUint32(16, 16, true); v.setUint16(20, 1, true);
+  v.setUint16(22, 1, true); v.setUint32(24, sr, true); v.setUint32(28, sr * 2, true); v.setUint16(32, 2, true);
+  v.setUint16(34, 16, true); w(36, 'data'); v.setUint32(40, n * 2, true);
+  return URL.createObjectURL(new Blob([b], { type: 'audio/wav' }));
+}
+let keepAlive;
+function unlockAudio() {
+  try { if (navigator.audioSession) navigator.audioSession.type = 'playback'; } catch {}
+  audioCtx();
+  ctx.resume();
+  const b = ctx.createBuffer(1, 1, 22050), s = ctx.createBufferSource();
+  s.buffer = b; s.connect(ctx.destination); s.start(0);
+  if (!keepAlive) { keepAlive = new Audio(silentWavUrl()); keepAlive.loop = true; keepAlive.setAttribute('playsinline', ''); }
+  keepAlive.play().catch(() => {});
+}
+
+// Map between AudioContext time and performance.now(). getOutputTimestamp tells us when a given
+// context sample actually leaves the device (includes the browser/OS output buffer). We keep a
+// rolling median because individual readings are jittery.
+const ctxOffs = [];
+function sampleCtxOffset() {
+  if (!ctx || ctx.state !== 'running') return;
+  let off;
+  const ts = ctx.getOutputTimestamp ? ctx.getOutputTimestamp() : null;
+  if (ts && ts.contextTime > 0 && ts.performanceTime > 0) off = ts.performanceTime - ts.contextTime * 1000;
+  else off = performance.now() + ((ctx.baseLatency || 0) + (ctx.outputLatency || 0)) * 1000 - ctx.currentTime * 1000;
+  ctxOffs.push(off); if (ctxOffs.length > 21) ctxOffs.shift();
+}
+// K: server-time-at-which-the-speaker-emits(ctxTime c) = c*1000 + K
+let frozenK = null; // frozen during calibration so the measurement timeline is stable
+function getK(trim = me().trim || 0) {
+  if (frozenK !== null) return frozenK + trim;
+  if (!ctxOffs.length) sampleCtxOffset();
+  return median(ctxOffs) + clock.offset + trim;
+}
+const ctxAt = (serverT, K = getK()) => (serverT - K) / 1000;
+
+// ---- decoded song cache
+const fileCache = new Map(); // url -> Promise<ArrayBuffer>
+const bufCache = new Map(); // trackId -> Promise<AudioBuffer>
+function fetchFile(url) {
+  if (!fileCache.has(url)) {
+    const p = fetch(url).then((r) => { if (!r.ok) throw new Error('download failed'); return r.arrayBuffer(); });
+    p.catch(() => fileCache.delete(url));
+    fileCache.set(url, p);
+    while (fileCache.size > 8) fileCache.delete(fileCache.keys().next().value);
+  }
+  return fileCache.get(url);
+}
+function getBuffer(item) {
+  if (!bufCache.has(item.trackId)) {
+    const p = fetchFile(item.url).then((ab) => new Promise((res, rej) => audioCtx().decodeAudioData(ab.slice(0), res, rej)));
+    p.then((buf) => { if (!item.duration || Math.abs(item.duration - buf.duration) > 0.3) cmd('duration', { trackId: item.trackId, duration: buf.duration }); });
+    p.catch(() => bufCache.delete(item.trackId));
+    bufCache.set(item.trackId, p);
+    while (bufCache.size > 3) bufCache.delete(bufCache.keys().next().value); // ~40MB each decoded
+  }
+  return bufCache.get(item.trackId);
+}
+
+// ---- the player
+const player = { src: null, gain: null, key: null, c0: 0, p0: 0, startAt: 0, buf: null, err: 0, strikes: 0, loading: false };
+function stopSource() {
+  if (!player.src) return;
+  const t = ctx.currentTime, g = player.gain.gain;
+  g.cancelScheduledValues(t); g.setValueAtTime(g.value, t); g.linearRampToValueAtTime(0, t + 0.03);
+  try { player.src.stop(t + 0.04); } catch {}
+  player.src = null;
+}
+function startSource(buf, startAt) {
+  const K = getK();
+  let c = ctx.currentTime + 0.15;
+  let p = (c * 1000 + K - startAt) / 1000; // song position that will be heard at context time c
+  if (p < 0) { c -= p; p = 0; }
+  if (p >= buf.duration - 0.05) return;
+  const src = ctx.createBufferSource(); src.buffer = buf;
+  const g = ctx.createGain();
+  if (p > 0.05) { g.gain.setValueAtTime(0, c); g.gain.linearRampToValueAtTime(1, c + 0.03); }
+  src.connect(g).connect(master);
+  src.start(c, p);
+  Object.assign(player, { src, gain: g, c0: c, p0: p, startAt, buf, strikes: 0, err: 0, trim: me().trim || 0 });
+}
+// Check every half second that what's coming out matches where we should be; resync if off.
+function driftCheck() {
+  sampleCtxOffset();
+  if (!player.src) return;
+  if ((me().trim || 0) !== player.trim) { stopSource(); return startSource(player.buf, player.startAt); } // delay changed: apply now
+  const c = ctx.currentTime;
+  if (c < player.c0 + 0.1) return;
+  const actual = player.p0 + (c - player.c0);
+  const expected = (c * 1000 + getK() - player.startAt) / 1000;
+  const err = (actual - expected) * 1000;
+  player.err = err;
+  if (Math.abs(err) > 80 || (Math.abs(err) > 20 && ++player.strikes >= 3)) { stopSource(); startSource(player.buf, player.startAt); }
+  else if (Math.abs(err) <= 20) player.strikes = 0;
+}
+
+async function applyPlayback() {
+  if (!state || !joined) return;
+  const p = state.playback;
+  const item = state.queue[p.index];
+  const active = me().enabled && !state.calib && !state.test && p.status === 'playing' && item;
+  if (!active) { stopSource(); player.key = null; player.loading = false; render.now(); return; }
+  const key = item.uid + '@' + p.startAt;
+  if (player.key === key) return;
+  player.key = key;
+  stopSource();
+  player.loading = true; render.now();
+  let buf;
+  try { buf = await getBuffer(item); } catch { toast('Could not load "' + item.title + '"'); }
+  if (player.key !== key) return;
+  player.loading = false;
+  if (buf) { await ctx.resume(); startSource(buf, p.startAt); }
+  render.now();
+  // Get the next song ready so the transition is seamless
+  const next = state.queue[(p.index + 1) % state.queue.length];
+  if (next && next.trackId !== item.trackId) setTimeout(() => getBuffer(next).catch(() => {}), 3000);
+}
+
+// ---- metronome ("click track") for checking sync by ear
+const metro = { timer: null, startAt: 0, k: 0 };
+function click(c, accent) {
+  const o = ctx.createOscillator(), g = ctx.createGain();
+  o.frequency.value = accent ? 1760 : 1175;
+  g.gain.setValueAtTime(0.0001, c); g.gain.exponentialRampToValueAtTime(0.9, c + 0.002); g.gain.exponentialRampToValueAtTime(0.0001, c + 0.06);
+  o.connect(g).connect(master); o.start(c); o.stop(c + 0.07);
+}
+function metroTick() {
+  const K = getK(), heardNow = ctx.currentTime * 1000 + K, start = metro.startAt;
+  if (metro.k < 0) metro.k = Math.max(0, Math.ceil((heardNow + 120 - start) / 500));
+  while (start + metro.k * 500 < heardNow + 500) {
+    const c = ctxAt(start + metro.k * 500, K);
+    if (c > ctx.currentTime + 0.02) click(c, metro.k % 4 === 0);
+    metro.k++;
+  }
+}
+function applyTest() {
+  const on = joined && state?.test && me().enabled;
+  if (!on) { clearInterval(metro.timer); metro.timer = null; metro.startAt = 0; return; }
+  if (metro.timer && metro.startAt === state.test.startAt) return;
+  clearInterval(metro.timer);
+  metro.startAt = state.test.startAt; metro.k = -1;
+  metro.timer = setInterval(metroTick, 100); metroTick();
+}
+
+// ===================================================================== calibration
+// Each speaker plays a short chirp in its own time slot. One "listener" phone records with its
+// mic, finds each chirp with a matched filter, and works out how early/late each speaker is.
+// Only *relative* timing matters, so the listener's own mic latency cancels out.
+const CHIRP = { f0: 1500, f1: 7000, dur: 0.05 };
+function makeChirp(sr) {
+  const n = Math.round(CHIRP.dur * sr), out = new Float32Array(n), k = (CHIRP.f1 - CHIRP.f0) / CHIRP.dur;
+  for (let i = 0; i < n; i++) {
+    const t = i / sr, w = 0.5 - 0.5 * Math.cos((2 * Math.PI * i) / (n - 1));
+    out[i] = 0.9 * w * Math.sin(2 * Math.PI * (CHIRP.f0 * t + 0.5 * k * t * t));
+  }
+  return out;
+}
+const playedCalib = new Set();
+function applyCalibPlayback() {
+  const c = state?.calib;
+  if (!c || !joined || !me().enabled || playedCalib.has(c.id)) return;
+  playedCalib.add(c.id);
+  stopSource(); player.key = null;
+  const chirp = makeChirp(ctx.sampleRate), buf = ctx.createBuffer(1, chirp.length, ctx.sampleRate);
+  buf.copyToChannel(chirp, 0);
+  for (const s of c.slots) {
+    if (s.deviceId !== deviceId) continue;
+    const at = ctxAt(s.t);
+    if (at < ctx.currentTime + 0.02) continue;
+    const src = ctx.createBufferSource(); src.buffer = buf; src.connect(master); src.start(at);
+  }
+}
+
+// radix-2 FFT, in place
+function fft(re, im, inverse) {
+  const n = re.length;
+  for (let i = 1, j = 0; i < n; i++) {
+    let bit = n >> 1; for (; j & bit; bit >>= 1) j ^= bit; j ^= bit;
+    if (i < j) { [re[i], re[j]] = [re[j], re[i]]; [im[i], im[j]] = [im[j], im[i]]; }
+  }
+  for (let len = 2; len <= n; len <<= 1) {
+    const ang = (2 * Math.PI / len) * (inverse ? 1 : -1), wr = Math.cos(ang), wi = Math.sin(ang);
+    for (let i = 0; i < n; i += len) {
+      let cr = 1, ci = 0;
+      for (let j = 0; j < len / 2; j++) {
+        const a = i + j, b = a + len / 2;
+        const tr = re[b] * cr - im[b] * ci, ti = re[b] * ci + im[b] * cr;
+        re[b] = re[a] - tr; im[b] = im[a] - ti; re[a] += tr; im[a] += ti;
+        const nr = cr * wr - ci * wi; ci = cr * wi + ci * wr; cr = nr;
+      }
+    }
+  }
+}
+// returns corr[i] = sum_j x[i+j]*t[j]
+function xcorr(x, t) {
+  let n = 1; while (n < x.length + t.length) n <<= 1;
+  const xr = new Float64Array(n), xi = new Float64Array(n), tr = new Float64Array(n), ti = new Float64Array(n);
+  xr.set(x); tr.set(t);
+  fft(xr, xi, false); fft(tr, ti, false);
+  for (let i = 0; i < n; i++) { const r = xr[i] * tr[i] + xi[i] * ti[i], im = xi[i] * tr[i] - xr[i] * ti[i]; xr[i] = r; xi[i] = im; }
+  fft(xr, xi, true);
+  const out = new Float32Array(x.length);
+  for (let i = 0; i < x.length; i++) out[i] = xr[i] / n;
+  return out;
+}
+function findChirp(rec, sr, expectedIdx, tpl) {
+  const w0 = Math.max(0, Math.round(expectedIdx - 0.4 * sr)), w1 = Math.min(rec.length, Math.round(expectedIdx + 0.55 * sr));
+  if (w1 - w0 < tpl.length * 2) return null;
+  const corr = xcorr(rec.subarray(w0, w1), tpl);
+  let best = 0, bi = 0;
+  const env = new Float32Array(corr.length);
+  for (let i = 0; i < corr.length; i++) { env[i] = Math.abs(corr[i]); if (env[i] > best) { best = env[i]; bi = i; } }
+  // prefer the earliest strong peak (direct sound beats echoes)
+  for (let i = Math.max(0, bi - Math.round(0.02 * sr)); i < bi; i++) if (env[i] > 0.7 * best) { bi = i; break; }
+  const noise = median(Array.from(env.filter((_, i) => i % 7 === 0))) || 1e-9;
+  return { lagMs: ((w0 + bi - expectedIdx) / sr) * 1000, snr: best / noise };
+}
+
+let calibRunning = false;
+async function runCalibration() {
+  if (calibRunning) return;
+  const ids = [...document.querySelectorAll('#calibPanel input[data-cal]:checked')].map((i) => i.dataset.cal);
+  if (ids.length < 2) return toast('Pick at least 2 speakers');
+  calibRunning = true;
+  const panel = $('#calibPanel');
+  let stream, proc, srcNode;
+  try {
+    panel.querySelector('.calib-msg').textContent = 'Opening microphone…';
+    stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
+    await ctx.resume();
+    await syncClock(8);
+    for (let i = 0; i < 10; i++) { sampleCtxOffset(); await sleep(30); }
+    const K = getK(0); frozenK = median(ctxOffs) + clock.offset; // listener's own timeline, no trim
+    const sr = ctx.sampleRate, chunks = []; let recStartC = null, total = 0;
+    srcNode = ctx.createMediaStreamSource(stream);
+    proc = ctx.createScriptProcessor(4096, 1, 1);
+    proc.onaudioprocess = (e) => {
+      const d = e.inputBuffer.getChannelData(0);
+      if (recStartC === null) recStartC = ctx.currentTime - d.length / sr;
+      chunks.push(new Float32Array(d)); total += d.length;
+    };
+    const mute = ctx.createGain(); mute.gain.value = 0;
+    srcNode.connect(proc); proc.connect(mute); mute.connect(ctx.destination);
+
+    panel.querySelector('.calib-msg').textContent = 'Listening… speakers will chirp one at a time 🐦';
+    const res = await cmd('calibrate', { deviceIds: ids });
+    let cal = null;
+    for (let i = 0; i < 50 && !(cal = state.calib) ; i++) await sleep(100);
+    if (!cal || cal.id !== res.calibId) throw new Error('calibration did not start');
+    const last = cal.slots[cal.slots.length - 1].t;
+    while (serverNow() < last + 1300) await sleep(100);
+    proc.disconnect(); srcNode.disconnect();
+    stream.getTracks().forEach((t) => t.stop());
+    cmd('calibDone');
+
+    panel.querySelector('.calib-msg').textContent = 'Crunching…';
+    await sleep(20);
+    const rec = new Float32Array(total); let o = 0; for (const c of chunks) { rec.set(c, o); o += c.length; }
+    const tpl = makeChirp(sr);
+    const per = {};
+    for (const s of cal.slots) {
+      const idx = (ctxAt(s.t, K) - recStartC) * sr;
+      const r = findChirp(rec, sr, idx, tpl);
+      if (r && r.snr > 8) (per[s.deviceId] ||= []).push(r.lagMs);
+    }
+    frozenK = null;
+    // trust a speaker only if both rounds found it at (nearly) the same time
+    for (const id of Object.keys(per)) {
+      const v = per[id];
+      if (v.length < 2 || Math.max(...v) - Math.min(...v) > 12) delete per[id];
+    }
+    console.log('calibration lags', per);
+    const heard = Object.keys(per);
+    const lag = Object.fromEntries(heard.map((id) => [id, median(per[id])]));
+    const ref = median(Object.values(lag));
+    const trims = {};
+    for (const id of heard) trims[id] = (state.devices.find((d) => d.id === id)?.trim || 0) + Math.round(lag[id] - ref);
+    if (heard.length >= 2) await cmd('trims', { trims });
+    const name = (id) => esc(state.devices.find((d) => d.id === id)?.name || id);
+    panel.querySelector('.calib-msg').innerHTML = heard.length >= 2 ? '✅ Done! Run again to double-check (numbers should be near 0).' : '⚠️ Could not hear enough speakers. Turn them up / move closer and try again.';
+    panel.querySelector('.calib-res').innerHTML = ids.map((id) => lag[id] === undefined
+      ? `<div class="calib-row"><span>${name(id)}</span><span class="bad">not heard</span></div>`
+      : `<div class="calib-row"><span>${name(id)}</span><span class="${Math.abs(lag[id] - ref) < 15 ? 'ok' : ''}">${lag[id] - ref > 0 ? 'was late' : 'was early'} ${Math.abs(Math.round(lag[id] - ref))} ms → delay ${trims[id]} ms</span></div>`).join('');
+  } catch (e) {
+    console.error(e);
+    panel.querySelector('.calib-msg').textContent = '⚠️ ' + (e.name === 'NotAllowedError' ? 'Microphone permission was denied.' : e.message);
+    try { proc?.disconnect(); srcNode?.disconnect(); stream?.getTracks().forEach((t) => t.stop()); } catch {}
+    frozenK = null;
+  }
+  calibRunning = false;
+  $('#calibGo') && ($('#calibGo').disabled = false);
+}
+
+// ===================================================================== uploads
+function readSyncsafe(b, i) { return (b[i] << 21) | (b[i + 1] << 14) | (b[i + 2] << 7) | b[i + 3]; }
+async function readTags(file) {
+  const out = {};
+  const m = /^(.*?)\s+-\s+(.*)$/.exec(file.name.replace(/\.[^.]+$/, '').replace(/^\d+[\s.\-_]+/, ''));
+  if (m) { out.artist = m[1]; out.title = m[2]; } else out.title = file.name.replace(/\.[^.]+$/, '');
+  try {
+    const b = new Uint8Array(await file.slice(0, 256 * 1024).arrayBuffer());
+    if (b[0] !== 0x49 || b[1] !== 0x44 || b[2] !== 0x33) return out; // "ID3"
+    const ver = b[3], end = Math.min(b.length, 10 + readSyncsafe(b, 6));
+    let i = 10;
+    if (b[5] & 0x40) i += ver === 4 ? readSyncsafe(b, 10) : (b[10] << 24 | b[11] << 16 | b[12] << 8 | b[13]) + 4;
+    while (i + 10 < end) {
+      const id = String.fromCharCode(b[i], b[i + 1], b[i + 2], b[i + 3]);
+      if (!/^[A-Z0-9]{4}$/.test(id)) break;
+      const size = ver === 4 ? readSyncsafe(b, i + 4) : (b[i + 4] << 24 | b[i + 5] << 16 | b[i + 6] << 8 | b[i + 7]) >>> 0;
+      if (id === 'TIT2' || id === 'TPE1') {
+        const enc = b[i + 10], body = b.subarray(i + 11, i + 10 + size);
+        const dec = new TextDecoder(enc === 0 ? 'latin1' : enc === 3 ? 'utf-8' : enc === 2 ? 'utf-16be' : 'utf-16');
+        const txt = dec.decode(body).replace(/\u0000+$/g, '').split('\u0000')[0].trim();
+        if (txt) out[id === 'TIT2' ? 'title' : 'artist'] = txt;
+      }
+      i += 10 + size;
+    }
+  } catch {}
+  return out;
+}
+function getDuration(file) {
+  return new Promise((resolve) => {
+    const a = new Audio(); const url = URL.createObjectURL(file);
+    const done = (d) => { URL.revokeObjectURL(url); resolve(isFinite(d) ? d : 0); };
+    a.preload = 'metadata'; a.onloadedmetadata = () => done(a.duration); a.onerror = () => done(0);
+    setTimeout(() => done(0), 6000); a.src = url;
+  });
+}
+function uploadOne(file, meta, onProgress) {
+  return new Promise((resolve, reject) => {
+    const x = new XMLHttpRequest();
+    x.open('POST', '/api/upload');
+    x.setRequestHeader('x-filename', encodeURIComponent(file.name));
+    x.setRequestHeader('x-title', encodeURIComponent(meta.title || ''));
+    x.setRequestHeader('x-artist', encodeURIComponent(meta.artist || ''));
+    x.setRequestHeader('x-duration', String(meta.duration || 0));
+    x.upload.onprogress = (e) => e.lengthComputable && onProgress(e.loaded / e.total);
+    x.onload = () => (x.status === 200 ? resolve(JSON.parse(x.responseText)) : reject(new Error(JSON.parse(x.responseText || '{}').error || 'upload failed')));
+    x.onerror = () => reject(new Error('network error'));
+    x.send(file);
+  });
+}
+async function uploadFiles(files) {
+  const status = $('#uploadStatus'), ids = [];
+  let n = 0;
+  for (const f of files) {
+    n++;
+    try {
+      const meta = await readTags(f); meta.duration = await getDuration(f);
+      const t = await uploadOne(f, meta, (p) => { status.textContent = `Uploading ${n}/${files.length}: ${meta.title} ${Math.round(p * 100)}%`; });
+      ids.push(t.id);
+    } catch (e) { toast(f.name + ': ' + e.message, 4000); }
+  }
+  status.textContent = ids.length ? `✅ Added ${ids.length} song${ids.length > 1 ? 's' : ''} to the list` : '';
+  if (ids.length) await cmd('add', { trackIds: ids });
+  loadLibrary();
+}
+
+// ===================================================================== UI
+let tab = 'queue', library = [];
+const render = {
+  all() { if (!state) return; this.header(); this.now(); this.queue(); this.speakers(); if (tab === 'library') this.library(); },
+  header() {
+    if (!state) return;
+    $('#roomName').textContent = state.room;
+    const on = state.devices.filter((d) => d.online).length;
+    $('#peopleCount').textContent = `${on} phone${on === 1 ? '' : 's'}`;
+    const dot = $('#syncDot');
+    dot.className = 'dot ' + (!clock.ok || !es || es.readyState !== 1 ? '' : clock.rtt < 150 ? 'ok' : 'meh');
+  },
+  now() {
+    if (!state) return;
+    const p = state.playback, item = state.queue[p.index];
+    $('#nowTitle').textContent = item ? item.title : 'Nothing playing';
+    $('#nowArtist').textContent = item ? item.artist : 'Add songs, then press play';
+    $('#playBtn').textContent = p.status === 'playing' ? '⏸' : '▶';
+    let s = '';
+    if (state.calib) s = '🎤 Calibrating speakers…';
+    else if (state.test) s = '🥁 Click track is on (Speakers tab to stop)';
+    else if (!me().enabled) s = '🔇 This phone is muted (Speakers tab)';
+    else if (player.loading) s = '⏳ Loading song on this phone…';
+    else if (p.status === 'playing' && Math.abs(player.err) > 30) s = 'Re-syncing…';
+    $('#nowStatus').textContent = s;
+  },
+  progress() {
+    if (!state) return;
+    const p = state.playback, item = state.queue[p.index];
+    const dur = item?.duration || player.buf?.duration || 0;
+    const pos = p.status === 'playing' ? (serverNow() - p.startAt) / 1000 : p.pos || 0;
+    $('#tCur').textContent = pos < 0 ? '-' + fmt(-pos + 1) : fmt(pos);
+    $('#tDur').textContent = fmt(dur);
+    $('#barFill').style.width = dur ? Math.max(0, Math.min(100, (pos / dur) * 100)) + '%' : '0';
+  },
+  queue() {
+    const q = state.queue, cur = state.playback.index;
+    $('#loopChk').checked = state.loop;
+    $('#queueEmpty').classList.toggle('hidden', q.length > 0);
+    $('#queueList').innerHTML = q.map((t, i) => `
+      <li class="${i === cur ? 'cur' : ''}" data-uid="${t.uid}">
+        <div class="meta" data-play="${i}"><div class="t">${esc(t.title)}</div><div class="a">${esc(t.artist)} ${t.duration ? '· ' + fmt(t.duration) : ''}</div></div>
+        <button data-up="${i}" ${i === 0 ? 'disabled' : ''} aria-label="Move up">↑</button>
+        <button data-rm="${t.uid}" aria-label="Remove">✕</button>
+      </li>`).join('');
+  },
+  library() {
+    $('#libEmpty').classList.toggle('hidden', library.length > 0);
+    const inQueue = new Set(state?.queue.map((t) => t.trackId));
+    $('#libList').innerHTML = library.map((t) => `
+      <li><div class="meta" data-add="${t.id}"><div class="t">${esc(t.title)}</div><div class="a">${esc(t.artist)} ${t.duration ? '· ' + fmt(t.duration) : ''}</div></div>
+      ${inQueue.has(t.id) ? '<span class="badge on">in list</span>' : ''}
+      <button data-add="${t.id}" aria-label="Add">＋</button>
+      <button data-edit="${t.id}" aria-label="Edit">✎</button></li>`).join('');
+  },
+  speakers() {
+    const m = me();
+    $('#enabledChk').checked = m.enabled;
+    if (document.activeElement !== $('#myName')) $('#myName').value = m.name;
+    $('#myTrim').textContent = m.trim + ' ms';
+    $('#testBtn').textContent = state.test ? '⏹ Stop click track' : '🥁 Click track (listen & adjust by ear)';
+    $('#devList').innerHTML = state.devices.map((d) => `
+      <li>
+        <div class="meta"><div class="t">${esc(d.name)}${d.id === deviceId ? ' (this phone)' : ''}</div>
+          <div class="a">delay ${d.trim} ms ${d.enabled ? '' : '· muted'}</div></div>
+        <span class="badge ${d.online ? 'on' : ''}">${d.online ? 'online' : 'offline'}</span>
+        ${d.online ? '' : `<button data-forget="${d.id}" class="small ghost">forget</button>`}
+        <div class="trim-btns" data-dev="${d.id}"><button data-d="-50">−50</button><button data-d="-10">−10</button><button data-d="10">+10</button><button data-d="50">+50</button></div>
+      </li>`).join('');
+    const panel = $('#calibPanel');
+    if (!panel.classList.contains('hidden') && !calibRunning) {
+      const list = panel.querySelector('.calib-list');
+      const checked = new Set([...panel.querySelectorAll('input[data-cal]')].filter((i) => i.checked).map((i) => i.dataset.cal));
+      const fresh = !panel.dataset.init; panel.dataset.init = '1';
+      list.innerHTML = state.devices.filter((d) => d.online && d.enabled).map((d) => `
+        <label class="toggle small"><input type="checkbox" data-cal="${d.id}" ${(fresh ? d.id !== deviceId : checked.has(d.id)) ? 'checked' : ''}> ${esc(d.name)}${d.id === deviceId ? ' (this phone — only if it is NOT on Bluetooth)' : ''}</label>`).join('');
+    }
+  },
+};
+
+async function loadLibrary() {
+  const q = $('#searchBox').value;
+  library = await (await fetch('/api/library?q=' + encodeURIComponent(q))).json();
+  render.library();
+}
+
+// ---- events
+let es = null;
+function connect() {
+  es?.close();
+  es = new EventSource(`/api/events?room=${encodeURIComponent(room)}&device=${encodeURIComponent(deviceId)}&name=${encodeURIComponent(localStorage.bbName || '')}`);
+  es.onmessage = (e) => {
+    const s = JSON.parse(e.data);
+    if (s.type !== 'state') return;
+    const libChanged = state && JSON.stringify(state.queue.map((t) => t.title + t.artist)) !== JSON.stringify(s.queue.map((t) => t.title + t.artist));
+    state = s;
+    render.all();
+    if (libChanged && tab === 'library') loadLibrary();
+    applyCalibPlayback();
+    applyTest();
+    applyPlayback();
+  };
+  es.onerror = () => render.header();
+  es.onopen = () => render.header();
+}
+
+let wakeLock = null;
+async function keepScreenOn() {
+  try { if ('wakeLock' in navigator && document.visibilityState === 'visible') wakeLock = await navigator.wakeLock.request('screen'); } catch {}
+}
+
+async function join() {
+  room = ($('#joinRoom').value.trim() || 'bikebus').toLowerCase().replace(/[^a-z0-9-]/g, '') || 'bikebus';
+  const name = $('#joinName').value.trim();
+  if (!name) { $('#joinName').focus(); return toast('Give this phone a name so others know which speaker it is'); }
+  localStorage.bbRoom = room; localStorage.bbName = name;
+  history.replaceState(null, '', '#' + room);
+  unlockAudio();
+  keepScreenOn();
+  $('#join').classList.add('hidden'); $('#app').classList.remove('hidden');
+  joined = true;
+  syncClock(10).then(() => render.header());
+  connect();
+  loadLibrary();
+}
+
+function trimDelta(devId, delta) {
+  const d = devId === 'me' ? me() : state.devices.find((x) => x.id === devId);
+  if (!d) return;
+  cmd('device', { id: devId === 'me' ? deviceId : devId, trim: (d.trim || 0) + delta });
+}
+
+function bindUI() {
+  $('#joinRoom').value = room;
+  $('#joinName').value = localStorage.bbName || '';
+  $('#joinBtn').onclick = join;
+  $('#joinName').onkeydown = (e) => e.key === 'Enter' && join();
+
+  document.querySelectorAll('.tabs button').forEach((b) => (b.onclick = () => {
+    tab = b.dataset.tab;
+    document.querySelectorAll('.tabs button').forEach((x) => x.classList.toggle('on', x === b));
+    document.querySelectorAll('.tab').forEach((t) => t.classList.toggle('hidden', t.id !== 'tab-' + tab));
+    if (tab === 'library') loadLibrary();
+  }));
+
+  $('#playBtn').onclick = () => { unlockAudio(); cmd(state?.playback.status === 'playing' ? 'pause' : 'play'); };
+  $('#nextBtn').onclick = () => { unlockAudio(); cmd('next'); };
+  $('#prevBtn').onclick = () => { unlockAudio(); cmd('prev'); };
+  $('#bar').onclick = (e) => {
+    const item = state?.queue[state.playback.index]; if (!item?.duration) return;
+    const r = e.currentTarget.getBoundingClientRect();
+    cmd('seek', { pos: ((e.clientX - r.left) / r.width) * item.duration });
+  };
+  $('#shareBtn').onclick = async () => {
+    const url = location.origin + '/#' + room;
+    try { if (navigator.share) await navigator.share({ title: 'BBBeats', text: 'Join the bike bus music:', url }); else { await navigator.clipboard.writeText(url); toast('Link copied!'); } } catch {}
+  };
+
+  $('#queueList').onclick = (e) => {
+    const t = e.target.closest('[data-play],[data-up],[data-rm]'); if (!t) return;
+    unlockAudio();
+    if (t.dataset.play) cmd('play', { index: Number(t.dataset.play) });
+    else if (t.dataset.up) { const i = Number(t.dataset.up); cmd('move', { uid: state.queue[i].uid, to: i - 1 }); }
+    else if (t.dataset.rm) cmd('remove', { uid: t.dataset.rm });
+  };
+  $('#shuffleBtn').onclick = () => cmd('shuffle');
+  $('#loopChk').onchange = (e) => cmd('loop', { on: e.target.checked });
+  $('#clearBtn').onclick = () => confirm('Remove every song from the list? (Songs stay in the Songs tab.)') && cmd('clear');
+
+  let searchT;
+  $('#searchBox').oninput = () => { clearTimeout(searchT); searchT = setTimeout(loadLibrary, 200); };
+  $('#fileInput').onchange = (e) => { const f = [...e.target.files]; e.target.value = ''; if (f.length) uploadFiles(f); };
+  $('#addAllBtn').onclick = () => library.length && cmd('add', { trackIds: library.map((t) => t.id) }).then(() => toast(`Added ${library.length} songs`));
+  $('#libList').onclick = async (e) => {
+    const t = e.target.closest('[data-add],[data-edit]'); if (!t) return;
+    if (t.dataset.add) { await cmd('add', { trackIds: [t.dataset.add] }); toast('Added to the list'); return; }
+    const song = library.find((s) => s.id === t.dataset.edit);
+    const title = prompt('Song title (leave empty and press OK to DELETE this song)', song.title);
+    if (title === null) return;
+    if (title.trim() === '') { if (confirm('Delete "' + song.title + '" for everyone?')) await fetch('/api/library/edit', { method: 'POST', body: JSON.stringify({ id: song.id, delete: true }) }); }
+    else {
+      const artist = prompt('Artist', song.artist); if (artist === null) return;
+      await fetch('/api/library/edit', { method: 'POST', body: JSON.stringify({ id: song.id, title, artist }) });
+    }
+    loadLibrary();
+  };
+
+  $('#enabledChk').onchange = (e) => cmd('device', { enabled: e.target.checked });
+  $('#myName').onchange = (e) => { localStorage.bbName = e.target.value; cmd('device', { name: e.target.value }); };
+  document.addEventListener('click', (e) => {
+    const b = e.target.closest('.trim-btns button'); if (!b) return;
+    trimDelta(b.parentElement.dataset.dev, Number(b.dataset.d));
+  });
+  $('#devList').addEventListener('click', (e) => { const f = e.target.closest('[data-forget]'); if (f) cmd('forget', { id: f.dataset.forget }); });
+  $('#testBtn').onclick = () => { unlockAudio(); cmd('test', { on: !state?.test }); };
+  $('#calibBtn').onclick = () => {
+    unlockAudio();
+    const panel = $('#calibPanel');
+    if (!panel.classList.contains('hidden')) return panel.classList.add('hidden');
+    panel.innerHTML = '<p class="small"><b>Which speakers?</b></p><div class="calib-list"></div><button id="calibGo" class="primary">Start (chirps take ~10 s)</button><p class="calib-msg small"></p><div class="calib-res"></div>';
+    delete panel.dataset.init;
+    panel.classList.remove('hidden');
+    render.speakers();
+    $('#calibGo').onclick = () => { $('#calibGo').disabled = true; runCalibration(); };
+  };
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState !== 'visible' || !joined) return;
+    keepScreenOn(); ctx?.resume(); ctxOffs.length = 0;
+    syncClock(6).then(() => { player.key = null; applyPlayback(); });
+  });
+  // Any tap re-unlocks audio (iOS sometimes suspends it)
+  document.addEventListener('touchend', () => { if (joined && ctx && ctx.state !== 'running') ctx.resume(); }, { passive: true });
+}
+
+// ---- loops
+setInterval(() => { if (joined && !state?.calib) syncClock(3).then(() => render.header()); }, 20000);
+setInterval(() => { if (joined && ctx) { driftCheck(); render.now(); } }, 500);
+setInterval(() => { if (joined) render.progress(); }, 250);
+setInterval(() => {
+  if (!joined || !ctx) return;
+  const m = me();
+  $('#diag').textContent = `Network ±${Math.round(clock.rtt / 2)} ms · output buffer ${Math.round(((ctx.baseLatency || 0) + (ctx.outputLatency || 0)) * 1000)} ms · drift ${player.src ? Math.round(player.err) + ' ms' : '—'} · delay ${m.trim} ms`;
+}, 1000);
+
+bindUI();
+if (localStorage.bbName && location.hash) $('#joinBtn').focus();

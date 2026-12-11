@@ -1,0 +1,118 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0f172a">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<title>BBBeats</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🚲</text></svg>">
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+
+<!-- Join screen -->
+<section id="join" class="screen">
+  <div class="join-card">
+    <div class="logo">🚲🎶</div>
+    <h1>BBBeats</h1>
+    <p class="muted">Same music, every speaker, in sync.</p>
+    <label>Group code<input id="joinRoom" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="bikebus"></label>
+    <label>Name for this phone / speaker<input id="joinName" maxlength="30" placeholder="e.g. Sam's red speaker"></label>
+    <button id="joinBtn" class="big primary">Join &amp; turn on sound</button>
+    <p class="hint">Tip: connect this phone to its Bluetooth speaker first, turn the volume up, and keep the screen on while riding.</p>
+  </div>
+</section>
+
+<!-- Main app -->
+<section id="app" class="screen hidden">
+  <header class="top">
+    <div class="room">
+      <span class="dot" id="syncDot" title="sync status"></span>
+      <b id="roomName"></b>
+      <span class="muted small" id="peopleCount"></span>
+    </div>
+    <button id="shareBtn" class="ghost small">Invite</button>
+  </header>
+
+  <div class="now">
+    <div class="now-meta">
+      <div class="now-title" id="nowTitle">Nothing playing</div>
+      <div class="now-artist muted" id="nowArtist"></div>
+      <div class="now-status small" id="nowStatus"></div>
+    </div>
+    <div class="bar" id="bar"><div class="fill" id="barFill"></div></div>
+    <div class="times small muted"><span id="tCur">0:00</span><span id="tDur">0:00</span></div>
+    <div class="controls">
+      <button id="prevBtn" class="round" aria-label="Previous">⏮</button>
+      <button id="playBtn" class="round play" aria-label="Play">▶</button>
+      <button id="nextBtn" class="round" aria-label="Next">⏭</button>
+    </div>
+  </div>
+
+  <nav class="tabs">
+    <button data-tab="queue" class="on">Up next</button>
+    <button data-tab="library">Songs</button>
+    <button data-tab="speakers">Speakers</button>
+  </nav>
+
+  <div class="tab" id="tab-queue">
+    <div class="row-actions">
+      <button id="shuffleBtn" class="ghost small">🔀 Shuffle</button>
+      <label class="small toggle"><input type="checkbox" id="loopChk"> Repeat list</label>
+      <button id="clearBtn" class="ghost small danger">Clear…</button>
+    </div>
+    <ol id="queueList" class="list"></ol>
+    <p id="queueEmpty" class="empty">The list is empty. Go to <b>Songs</b> to add some.</p>
+  </div>
+
+  <div class="tab hidden" id="tab-library">
+    <div class="search">
+      <input id="searchBox" type="search" placeholder="Search songs…" autocomplete="off">
+    </div>
+    <div class="row-actions">
+      <label class="button primary small">⬆ Upload songs<input id="fileInput" type="file" accept="audio/*,.mp3,.m4a,.aac,.wav,.ogg,.flac,.opus" multiple hidden></label>
+      <button id="addAllBtn" class="ghost small">Add all shown</button>
+    </div>
+    <div id="uploadStatus" class="small"></div>
+    <ul id="libList" class="list"></ul>
+    <p id="libEmpty" class="empty hidden">No songs yet. Upload MP3/M4A files you own. They're saved for next Friday too.</p>
+  </div>
+
+  <div class="tab hidden" id="tab-speakers">
+    <div class="card">
+      <h3>This phone</h3>
+      <label class="toggle"><input type="checkbox" id="enabledChk"> Play music on this phone</label>
+      <label class="small">Name <input id="myName" maxlength="30"></label>
+      <div class="trim">
+        <div>Speaker delay <b id="myTrim">0 ms</b></div>
+        <div class="trim-btns" data-dev="me">
+          <button data-d="-50">−50</button><button data-d="-10">−10</button>
+          <button data-d="10">+10</button><button data-d="50">+50</button>
+        </div>
+        <p class="hint">Sounds <i>behind</i> the others? Press <b>+</b>. Sounds <i>ahead</i>? Press <b>−</b>.</p>
+      </div>
+      <div class="small muted" id="diag"></div>
+    </div>
+
+    <div class="card">
+      <h3>Line up the speakers</h3>
+      <p class="small">Group all the speakers together, about the same distance from you, volume up.</p>
+      <button id="calibBtn" class="big primary">🎤 Auto-sync with microphone</button>
+      <p class="hint">Use a phone that is <b>not</b> playing through a speaker as the listener. Each speaker will chirp in turn; the listener hears the chirps and fixes each delay. Run it twice to double-check.</p>
+      <div id="calibPanel" class="hidden"></div>
+      <button id="testBtn" class="ghost">🥁 Click track (listen &amp; adjust by ear)</button>
+    </div>
+
+    <div class="card">
+      <h3>All speakers</h3>
+      <ul id="devList" class="list devs"></ul>
+    </div>
+  </div>
+</section>
+
+<div id="toast" class="toast hidden"></div>
+<script src="/app.js"></script>
+</body>
+</html>
