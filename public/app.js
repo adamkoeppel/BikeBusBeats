@@ -86,21 +86,36 @@ function unlockAudio() {
 // Map between AudioContext time and performance.now(). getOutputTimestamp tells us when a given
 // context sample actually leaves the device (includes the browser/OS output buffer). We keep a
 // rolling median because individual readings are jittery.
-const ctxOffs = [];
+// Two parts, measured separately because phones (iPhones especially) report them noisily:
+//  * M: performance.now() at which ctx.currentTime == 0. currentTime advances in chunks (up to
+//    ~20-40 ms on iOS), so (now - currentTime) is a sawtooth whose *minimum* is the true value.
+//  * L: output latency, how long after "currentTime" the sound leaves the device. Taken from
+//    getOutputTimestamp() when its readings are sane, else from baseLatency/outputLatency.
+const mSamples = [], lSamples = [];
 function sampleCtxOffset() {
   if (!ctx || ctx.state !== 'running') return;
-  let off;
+  const now = performance.now(), ct = ctx.currentTime;
+  mSamples.push({ m: now - ct * 1000, at: now });
+  while (mSamples.length && mSamples[0].at < now - 8000) mSamples.shift();
   const ts = ctx.getOutputTimestamp ? ctx.getOutputTimestamp() : null;
-  if (ts && ts.contextTime > 0 && ts.performanceTime > 0) off = ts.performanceTime - ts.contextTime * 1000;
-  else off = performance.now() + ((ctx.baseLatency || 0) + (ctx.outputLatency || 0)) * 1000 - ctx.currentTime * 1000;
-  ctxOffs.push(off); if (ctxOffs.length > 21) ctxOffs.shift();
+  let lat = null;
+  if (ts && ts.contextTime > 0 && ts.performanceTime > 0) {
+    lat = (ct - ts.contextTime) * 1000 - (now - ts.performanceTime);
+    if (!(lat > 0 && lat < 400)) lat = null; // stale or nonsense reading: ignore it
+  }
+  if (lat === null) lat = ((ctx.baseLatency || 0) + (ctx.outputLatency || 0)) * 1000;
+  lSamples.push(lat); if (lSamples.length > 61) lSamples.shift();
+}
+function ctxPerfOffset() {
+  if (!mSamples.length) sampleCtxOffset();
+  if (!mSamples.length) return 0;
+  return Math.min(...mSamples.map((s) => s.m)) + median(lSamples);
 }
 // K: server-time-at-which-the-speaker-emits(ctxTime c) = c*1000 + K
 let frozenK = null; // frozen during calibration so the measurement timeline is stable
 function getK(trim = me().trim || 0) {
   if (frozenK !== null) return frozenK + trim;
-  if (!ctxOffs.length) sampleCtxOffset();
-  return median(ctxOffs) + clock.offset + trim;
+  return ctxPerfOffset() + clock.offset + trim;
 }
 const ctxAt = (serverT, K = getK()) => (serverT - K) / 1000;
 
@@ -128,7 +143,16 @@ function getBuffer(item) {
 }
 
 // ---- the player
-const player = { src: null, gain: null, key: null, c0: 0, p0: 0, startAt: 0, buf: null, err: 0, strikes: 0, loading: false };
+// Position tracking: pos(c) = aP + (c - aC) * rate. Small errors are fixed by nudging the playback
+// rate by 0.5% (inaudible) until caught up; only big errors cause a jump.
+const player = { src: null, gain: null, key: null, aC: 0, aP: 0, rate: 1, startAt: 0, buf: null, err: 0, strikes: 0, jumps: 0, loading: false };
+const posAt = (c) => player.aP + (c - player.aC) * player.rate;
+function setRate(r) {
+  if (!player.src || r === player.rate) return;
+  const c = ctx.currentTime;
+  player.aP = posAt(c); player.aC = c; player.rate = r;
+  player.src.playbackRate.setValueAtTime(r, c);
+}
 function stopSource() {
   if (!player.src) return;
   const t = ctx.currentTime, g = player.gain.gain;
@@ -147,7 +171,7 @@ function startSource(buf, startAt) {
   if (p > 0.05) { g.gain.setValueAtTime(0, c); g.gain.linearRampToValueAtTime(1, c + 0.03); }
   src.connect(g).connect(master);
   src.start(c, p);
-  Object.assign(player, { src, gain: g, c0: c, p0: p, startAt, buf, strikes: 0, err: 0, trim: me().trim || 0 });
+  Object.assign(player, { src, gain: g, aC: c, aP: p, rate: 1, startAt, buf, strikes: 0, err: 0, trim: me().trim || 0 });
 }
 // Check every half second that what's coming out matches where we should be; resync if off.
 function driftCheck() {
@@ -155,13 +179,15 @@ function driftCheck() {
   if (!player.src) return;
   if ((me().trim || 0) !== player.trim) { stopSource(); return startSource(player.buf, player.startAt); } // delay changed: apply now
   const c = ctx.currentTime;
-  if (c < player.c0 + 0.1) return;
-  const actual = player.p0 + (c - player.c0);
+  if (c < player.aC + 0.1) return;
   const expected = (c * 1000 + getK() - player.startAt) / 1000;
-  const err = (actual - expected) * 1000;
+  const err = (posAt(c) - expected) * 1000; // + means we're ahead
   player.err = err;
-  if (Math.abs(err) > 80 || (Math.abs(err) > 20 && ++player.strikes >= 3)) { stopSource(); startSource(player.buf, player.startAt); }
-  else if (Math.abs(err) <= 20) player.strikes = 0;
+  const a = Math.abs(err);
+  if (a > 120 && ++player.strikes >= 2) { player.jumps++; stopSource(); return startSource(player.buf, player.startAt); }
+  if (a <= 120) player.strikes = 0;
+  if (a > 8) setRate(err > 0 ? 0.995 : 1.005); // drift back gently
+  else if (a < 3) setRate(1);
 }
 
 async function applyPlayback() {
@@ -300,7 +326,7 @@ async function runCalibration() {
     await ctx.resume();
     await syncClock(8);
     for (let i = 0; i < 10; i++) { sampleCtxOffset(); await sleep(30); }
-    const K = getK(0); frozenK = median(ctxOffs) + clock.offset; // listener's own timeline, no trim
+    const K = getK(0); frozenK = K; // listener's own timeline, no trim
     const sr = ctx.sampleRate, chunks = []; let recStartC = null, total = 0;
     srcNode = ctx.createMediaStreamSource(stream);
     proc = ctx.createScriptProcessor(4096, 1, 1);
@@ -730,7 +756,7 @@ function bindUI() {
 
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState !== 'visible' || !joined) return;
-    keepScreenOn(); ctx?.resume(); ctxOffs.length = 0;
+    keepScreenOn(); ctx?.resume(); mSamples.length = 0; lSamples.length = 0;
     syncClock(6).then(() => { player.key = null; applyPlayback(); });
   });
   // Any tap re-unlocks audio (iOS sometimes suspends it)
@@ -740,11 +766,12 @@ function bindUI() {
 // ---- loops
 setInterval(() => { if (joined && !state?.calib) syncClock(3).then(() => render.header()); }, 20000);
 setInterval(() => { if (joined && ctx) { driftCheck(); render.now(); } }, 500);
+setInterval(() => { if (joined && ctx) sampleCtxOffset(); }, 97); // many samples so the sawtooth minimum is accurate
 setInterval(() => { if (joined) render.progress(); }, 250);
 setInterval(() => {
   if (!joined || !ctx) return;
   const m = me();
-  $('#diag').textContent = `Network ±${Math.round(clock.rtt / 2)} ms · output buffer ${Math.round(((ctx.baseLatency || 0) + (ctx.outputLatency || 0)) * 1000)} ms · drift ${player.src ? Math.round(player.err) + ' ms' : '—'} · delay ${m.trim} ms`;
+  $('#diag').textContent = `Network ±${Math.round(clock.rtt / 2)} ms · output buffer ${Math.round(((ctx.baseLatency || 0) + (ctx.outputLatency || 0)) * 1000)} ms · drift ${player.src ? Math.round(player.err) + ' ms' : '—'}${player.rate !== 1 ? ' (easing)' : ''} · jumps ${player.jumps} · delay ${m.trim} ms`;
 }, 1000);
 
 bindUI();
