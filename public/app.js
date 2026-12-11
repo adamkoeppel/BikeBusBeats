@@ -15,7 +15,7 @@ function toast(msg, ms = 2500) {
 }
 
 // ===================================================================== identity
-const deviceId = localStorage.bbId || (localStorage.bbId = rid());
+let deviceId = localStorage.bbId || (localStorage.bbId = rid()); // may be swapped on join ("welcome back")
 let room = decodeURIComponent(location.hash.slice(1)) || localStorage.bbRoom || 'bikebus';
 let state = null; // latest server state
 let joined = false;
@@ -642,10 +642,21 @@ async function join() {
   room = ($('#joinRoom').value.trim() || 'bikebus').toLowerCase().replace(/[^a-z0-9-]/g, '') || 'bikebus';
   const name = $('#joinName').value.trim();
   if (!name) { $('#joinName').focus(); return toast('Give this phone a name so others know which speaker it is'); }
+  unlockAudio(); // must happen right away, inside the tap (iOS)
+  keepScreenOn();
+  // Welcome back: a different browser on the same phone (QR scanner, in-app browser) has its own
+  // storage, so it looks like a new phone. If this name matches an offline speaker, take its place.
+  try {
+    const devs = await (await fetch('/api/devices?room=' + encodeURIComponent(room))).json();
+    const known = devs.some((d) => d.id === deviceId);
+    const match = devs.find((d) => !d.online && d.id !== deviceId && d.name.trim().toLowerCase() === name.toLowerCase());
+    if (!known && match) {
+      deviceId = localStorage.bbId = match.id;
+      setTimeout(() => toast(`👋 Welcome back, ${match.name}! Your ${match.trim} ms delay is restored.`, 4000), 600);
+    }
+  } catch {}
   localStorage.bbRoom = room; localStorage.bbName = name;
   history.replaceState(null, '', '#' + room);
-  unlockAudio();
-  keepScreenOn();
   $('#join').classList.add('hidden'); $('#app').classList.remove('hidden');
   joined = true;
   syncClock(10).then(() => render.header());

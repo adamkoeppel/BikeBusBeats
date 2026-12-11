@@ -357,6 +357,11 @@ const server = http.createServer(async (req, res) => {
       return send(res, 200, { ok: true, calibId: r.calib?.id });
     }
 
+    if (p === '/api/devices') { // for "welcome back" matching on join
+      const r = getRoom(url.searchParams.get('room'));
+      return send(res, 200, publicState(r).devices.map(({ id, name, trim, online }) => ({ id, name, trim, online })));
+    }
+
     if (p === '/api/library') {
       const q = (url.searchParams.get('q') || '').toLowerCase().trim();
       const words = q.split(/\s+/).filter(Boolean);
