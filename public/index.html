@@ -34,7 +34,10 @@
       <b id="roomName"></b>
       <span class="muted small" id="peopleCount"></span>
     </div>
-    <button id="shareBtn" class="ghost small">📱 Invite</button>
+    <span>
+      <button id="pocketBtn" class="ghost small">🌙 Pocket</button>
+      <button id="shareBtn" class="ghost small">📱 Invite</button>
+    </span>
   </header>
 
   <div class="now">
@@ -124,7 +127,7 @@
       <li>📷 Scan with the <b>Camera</b> app. If it opens a mini browser, tap the <b>Safari</b> button.</li>
       <li>🔊 Connect your Bluetooth speaker and turn it up.</li>
       <li>👋 Name your speaker and tap <b>Join</b>. Use the <b>same name every week</b> and your settings come right back.</li>
-      <li>🔆 Keep your screen on while riding.</li>
+      <li>🔆 Don't lock your phone while riding. Tap <b>🌙 Pocket</b> to make it pocket-safe.</li>
     </ol>
     <div class="row-actions center">
       <button id="shareLinkBtn" class="primary">Share link</button>
@@ -140,6 +143,15 @@
     <h3 id="sheetTitle"></h3>
     <div id="sheetBody"></div>
     <div id="sheetBtns" class="sheet-btns"></div>
+  </div>
+</div>
+
+<!-- Pocket mode: black screen, ignores touches, music keeps playing in sync -->
+<div id="pocket" class="pocket hidden">
+  <div class="pocket-info">
+    <div id="pocketSong"></div>
+    <div class="pocket-hint">🔒 Pocket mode · music keeps playing<br>Hold anywhere for 2 seconds to unlock</div>
+    <div class="pocket-bar"><div id="pocketFill"></div></div>
   </div>
 </div>
 

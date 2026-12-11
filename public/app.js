@@ -826,6 +826,46 @@ function bindUI() {
   document.addEventListener('touchend', () => { if (joined && ctx && ctx.state !== 'running') ctx.resume(); }, { passive: true });
 }
 
+// ---- pocket mode: black screen that ignores touches (OLED black also saves battery)
+const pocket = { on: false, holdT: null, raf: null, start: 0 };
+function pocketOn() {
+  pocket.on = true; keepScreenOn();
+  $('#pocket').classList.remove('hidden');
+  pocketTick();
+  toast('🌙 Pocket mode on. Hold 2 seconds to unlock.', 2500);
+}
+function pocketOff() { pocket.on = false; $('#pocket').classList.add('hidden'); }
+function pocketTick() {
+  if (!pocket.on) return;
+  const item = state?.queue[state.playback.index];
+  $('#pocketSong').textContent = item && state.playback.status === 'playing' ? '♪ ' + item.title : '';
+  // drift the text around slowly so nothing sits in one spot on the screen
+  $('.pocket-info').style.transform = `translate(${Math.round(Math.random() * 60 - 30)}px, ${Math.round(Math.random() * 200 - 100)}px)`;
+  setTimeout(pocketTick, 10000);
+}
+function pocketBind() {
+  const el = $('#pocket'), HOLD = 2000;
+  const begin = (e) => {
+    e.preventDefault();
+    pocket.start = performance.now();
+    cancelAnimationFrame(pocket.raf);
+    const step = () => {
+      const f = Math.min(1, (performance.now() - pocket.start) / HOLD);
+      $('#pocketFill').style.width = f * 100 + '%';
+      if (f >= 1) { end(); pocketOff(); toast('🔓 Unlocked'); return; }
+      pocket.raf = requestAnimationFrame(step);
+    };
+    pocket.raf = requestAnimationFrame(step);
+  };
+  const end = () => { cancelAnimationFrame(pocket.raf); $('#pocketFill').style.width = '0'; };
+  el.addEventListener('touchstart', begin, { passive: false });
+  el.addEventListener('touchend', end); el.addEventListener('touchcancel', end);
+  el.addEventListener('touchmove', (e) => e.preventDefault(), { passive: false });
+  el.addEventListener('mousedown', begin); el.addEventListener('mouseup', end); el.addEventListener('mouseleave', end);
+  el.addEventListener('contextmenu', (e) => e.preventDefault());
+  $('#pocketBtn').onclick = () => { unlockAudio(); pocketOn(); };
+}
+
 // ---- loops
 setInterval(() => { if (joined && !state?.calib) syncClock(3).then(() => render.header()); }, 20000);
 setInterval(() => { if (joined && ctx) { driftCheck(); render.now(); } }, 500);
@@ -838,4 +878,5 @@ setInterval(() => {
 }, 1000);
 
 bindUI();
+pocketBind();
 if (localStorage.bbName && location.hash) $('#joinBtn').focus();
