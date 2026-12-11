@@ -254,14 +254,15 @@ function makeChirp(sr) {
 const playedCalib = new Set();
 function applyCalibPlayback() {
   const c = state?.calib;
-  if (!c || !joined || !me().enabled || playedCalib.has(c.id)) return;
+  const isRef = c?.by === deviceId; // the listener chirps too, as the timing reference
+  if (!c || !joined || (!me().enabled && !isRef) || playedCalib.has(c.id)) return;
   playedCalib.add(c.id);
   stopSource(); player.key = null;
   const chirp = makeChirp(ctx.sampleRate), buf = ctx.createBuffer(1, chirp.length, ctx.sampleRate);
   buf.copyToChannel(chirp, 0);
   for (const s of c.slots) {
     if (s.deviceId !== deviceId) continue;
-    const at = ctxAt(s.t);
+    const at = isRef ? ctxAt(s.t, getK(0)) : ctxAt(s.t); // reference: true time, no delay setting
     if (at < ctx.currentTime + 0.02) continue;
     const src = ctx.createBufferSource(); src.buffer = buf; src.connect(master); src.start(at);
   }
@@ -317,7 +318,7 @@ function restorePlaybackSession() { try { if (navigator.audioSession) navigator.
 async function runCalibration() {
   if (calibRunning) return;
   const ids = [...document.querySelectorAll('#calibPanel input[data-cal]:checked')].map((i) => i.dataset.cal);
-  if (ids.length < 2) return toast('Pick at least 2 speakers');
+  if (ids.length < 1) return toast('Pick at least 1 speaker');
   calibRunning = true;
   const panel = $('#calibPanel');
   let stream, proc, srcNode;
@@ -328,7 +329,8 @@ async function runCalibration() {
     stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
     await ctx.resume();
     await syncClock(8);
-    for (let i = 0; i < 10; i++) { sampleCtxOffset(); await sleep(30); }
+    mSamples.length = 0; lSamples.length = 0; // output latency can change once the mic is on
+    for (let i = 0; i < 15; i++) { sampleCtxOffset(); await sleep(31); }
     const K = getK(0); frozenK = K; // listener's own timeline, no trim
     const sr = ctx.sampleRate, chunks = []; let recStartC = null, total = 0;
     srcNode = ctx.createMediaStreamSource(stream);
@@ -342,7 +344,7 @@ async function runCalibration() {
     srcNode.connect(proc); proc.connect(mute); mute.connect(ctx.destination);
 
     panel.querySelector('.calib-msg').textContent = 'Listening… speakers will chirp one at a time 🐦';
-    const res = await cmd('calibrate', { deviceIds: ids });
+    const res = await cmd('calibrate', { deviceIds: [deviceId, ...ids] });
     let cal = null;
     for (let i = 0; i < 50 && !(cal = state.calib) ; i++) await sleep(100);
     if (!cal || cal.id !== res.calibId) throw new Error('calibration did not start');
@@ -370,14 +372,21 @@ async function runCalibration() {
       if (v.length < 2 || Math.max(...v) - Math.min(...v) > 12) delete per[id];
     }
     console.log('calibration lags', per);
-    const heard = Object.keys(per);
-    const lag = Object.fromEntries(heard.map((id) => [id, median(per[id])]));
-    const ref = median(Object.values(lag));
+    const lag = Object.fromEntries(Object.keys(per).map((id) => [id, median(per[id])]));
+    // Line everyone up to TRUE time using this phone's own speaker (whose delay the phone knows) as the
+    // reference, so phones playing on their own speakers match too. Without it, fall back to the
+    // speakers' average (they'll match each other, but not phone speakers).
+    const hasRef = lag[deviceId] !== undefined;
+    const others = ids.filter((id) => lag[id] !== undefined);
+    const ref = hasRef ? lag[deviceId] : median(others.map((id) => lag[id]));
     const trims = {};
-    for (const id of heard) trims[id] = (state.devices.find((d) => d.id === id)?.trim || 0) + Math.round(lag[id] - ref);
-    if (heard.length >= 2) await cmd('trims', { trims });
+    for (const id of others) trims[id] = (state.devices.find((d) => d.id === id)?.trim || 0) + Math.round(lag[id] - ref);
+    const okRun = others.length >= (hasRef ? 1 : 2);
+    if (okRun) await cmd('trims', { trims });
     const name = (id) => esc(state.devices.find((d) => d.id === id)?.name || id);
-    panel.querySelector('.calib-msg').innerHTML = heard.length >= 2 ? '✅ Done! Run again to double-check (numbers should be near 0).' : '⚠️ Could not hear enough speakers. Turn them up / move closer and try again.';
+    panel.querySelector('.calib-msg').innerHTML = !okRun ? '⚠️ Could not hear enough speakers. Turn them up / move closer and try again.'
+      : hasRef ? '✅ Done! Lined up to this phone\'s speaker, so phone speakers match too. Run again to double-check (numbers near 0).'
+      : '✅ Speakers lined up with each other, but this phone\'s reference chirp wasn\'t heard, so phones playing on their own speakers may not match. Turn this phone\'s volume up and run again.';
     panel.querySelector('.calib-res').innerHTML = ids.map((id) => lag[id] === undefined
       ? `<div class="calib-row"><span>${name(id)}</span><span class="bad">not heard</span></div>`
       : `<div class="calib-row"><span>${name(id)}</span><span class="${Math.abs(lag[id] - ref) < 15 ? 'ok' : ''}">${lag[id] - ref > 0 ? 'was late' : 'was early'} ${Math.abs(Math.round(lag[id] - ref))} ms → delay ${trims[id]} ms</span></div>`).join('');
@@ -605,8 +614,9 @@ const render = {
       const list = panel.querySelector('.calib-list');
       const checked = new Set([...panel.querySelectorAll('input[data-cal]')].filter((i) => i.checked).map((i) => i.dataset.cal));
       const fresh = !panel.dataset.init; panel.dataset.init = '1';
-      list.innerHTML = state.devices.filter((d) => d.online && d.enabled).map((d) => `
-        <label class="toggle small"><input type="checkbox" data-cal="${d.id}" ${(fresh ? d.id !== deviceId : checked.has(d.id)) ? 'checked' : ''}> ${esc(d.name)}${d.id === deviceId ? ' (this phone — only if it is NOT on Bluetooth)' : ''}</label>`).join('');
+      list.innerHTML = state.devices.filter((d) => d.online && d.enabled && d.id !== deviceId).map((d) => `
+        <label class="toggle small"><input type="checkbox" data-cal="${d.id}" ${(fresh || checked.has(d.id)) ? 'checked' : ''}> ${esc(d.name)}</label>`).join('')
+        + '<p class="hint">📍 <b>This phone</b> chirps too, as the timing reference. Keep it <b>off Bluetooth</b> with its volume up.</p>';
     }
   },
 };
