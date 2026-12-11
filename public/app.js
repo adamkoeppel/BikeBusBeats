@@ -638,10 +638,27 @@ async function keepScreenOn() {
   try { if ('wakeLock' in navigator && document.visibilityState === 'visible') wakeLock = await navigator.wakeLock.request('screen'); } catch {}
 }
 
+// A default people will want to change, and a bouncer for boring names (unique names are how a
+// phone gets its saved delay back next week).
+const DEFAULT_NAME = 'BoringPersonPhoneLameChangeThisName!';
+const BORING = ['phone', 'iphone', 'my phone', 'speaker', 'my speaker', 'android', 'test', 'bluetooth', 'jbl', 'ue boom',
+  'name', 'me', 'mine', 'dad', 'mom', 'mum', 'papa', 'mama', 'hi', 'hello', 'asdf', 'x'];
+function nameProblem(name) {
+  const n = name.trim().toLowerCase();
+  if (!n) return 'Your speaker needs a name! Something fun and unique.';
+  if (n === DEFAULT_NAME.toLowerCase()) return pick([
+    'Nice try. Change the name, you boring person. 😑',
+    `${CHIEF} saw that. Pick a real name.`,
+    'The name literally says to change it.',
+  ]);
+  if (BORING.includes(n)) return `"${name}"? Every phone is a phone. Pick something fun and unique, like "Turbo Taco Speaker".`;
+  return '';
+}
 async function join() {
   room = ($('#joinRoom').value.trim() || 'bikebus').toLowerCase().replace(/[^a-z0-9-]/g, '') || 'bikebus';
   const name = $('#joinName').value.trim();
-  if (!name) { $('#joinName').focus(); return toast('Give this phone a name so others know which speaker it is'); }
+  const why = nameProblem(name);
+  if (why) { $('#joinName').focus(); $('#joinName').select(); return toast(why, 4000); }
   unlockAudio(); // must happen right away, inside the tap (iOS)
   keepScreenOn();
   // Welcome back: a different browser on the same phone (QR scanner, in-app browser) has its own
@@ -672,7 +689,9 @@ function trimDelta(devId, delta) {
 
 function bindUI() {
   $('#joinRoom').value = room;
-  $('#joinName').value = localStorage.bbName || '';
+  $('#joinName').value = localStorage.bbName || DEFAULT_NAME;
+  // Tapping the silly default selects it all, so typing replaces it
+  $('#joinName').addEventListener('focus', (e) => { if (e.target.value === DEFAULT_NAME) setTimeout(() => e.target.select(), 0); });
   $('#joinBtn').onclick = join;
   $('#joinName').addEventListener('keydown', (e) => { if (e.key === 'Enter') join(); });
 
@@ -757,7 +776,11 @@ function bindUI() {
   };
 
   $('#enabledChk').onchange = (e) => cmd('device', { enabled: e.target.checked });
-  $('#myName').onchange = (e) => { localStorage.bbName = e.target.value; cmd('device', { name: e.target.value }); };
+  $('#myName').onchange = (e) => {
+    const why = nameProblem(e.target.value);
+    if (why) { toast(why, 4000); e.target.value = me().name; return; }
+    localStorage.bbName = e.target.value; cmd('device', { name: e.target.value });
+  };
   document.addEventListener('click', (e) => {
     const b = e.target.closest('.trim-btns button'); if (!b) return;
     trimDelta(b.parentElement.dataset.dev, Number(b.dataset.d));
