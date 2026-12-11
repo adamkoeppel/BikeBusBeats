@@ -492,7 +492,12 @@ const sheet = (title, html, buttons) => new Promise((resolve) => {
   m.onclick = (e) => { const b = e.target.closest('[data-i]'); if (b) close(buttons[b.dataset.i].value); else if (e.target === m) close(null); };
 });
 const pick = (a) => a[Math.floor(Math.random() * a.length)];
+// The founder and Chief of the Taste Police. Change this if you run your own bike bus.
+const CHIEF = 'Adam';
 const COPS = [
+  `${CHIEF} has been notified.`,
+  `Chief Inspector ${CHIEF} would like a word. In the office. Now.`,
+  `${CHIEF} didn't build this app so your kids could ride to school to <i>this</i>.`,
   'Step away from the kids\' music. Slowly.',
   'This song has been flagged as <b>Kids Music™</b>. Prolonged exposure produces adults who think Imagine Dragons is "kind of edgy."',
   'Your child deserves Talking Heads. Your child deserves the Clash. Your child does <i>not</i> deserve this.',
@@ -511,7 +516,7 @@ async function addTracks(list) {
     const names = flagged.slice(0, 4).map((t) => `“${esc(t.title)}”`).join(', ') + (flagged.length > 4 ? ` and ${flagged.length - 4} more` : '');
     const yes = await sheet('🚨 TASTE POLICE 🚨', `<p>${pick(COPS)}</p><p class="small muted">Flagged: ${names}</p>`,
       [{ label: pick(OOPS), cls: 'primary', value: false }, { label: pick(ANYWAY), cls: 'danger ghost', value: true }]);
-    if (yes) { go = list; toast('Fine. It\'s on your conscience. 🫡', 3000); }
+    if (yes) { go = list; toast(`Fine. It's on your conscience. ${CHIEF} will remember this. 🫡`, 3500); }
     else if (flagged.length) toast(`🚔 Confiscated ${flagged.length} song${flagged.length > 1 ? 's' : ''}.`);
   }
   if (!go.length) return;
@@ -707,11 +712,11 @@ function bindUI() {
   $('#addAllBtn').onclick = () => library.length && addTracks(library);
   $('#policeChk').onchange = async (e) => {
     if (!e.target.checked) {
-      const sure = await sheet('Fire the Taste Police?', '<p>Without them, there is nothing standing between these children and a Kidz Bop cover of an Imagine Dragons song.</p>',
+      const sure = await sheet('Fire the Taste Police?', `<p>Without them, there is nothing standing between these children and a Kidz Bop cover of an Imagine Dragons song.</p><p><b>Remember: somewhere, ${CHIEF} is judging you.</b></p>`,
         [{ label: 'Keep them on duty', cls: 'primary', value: false }, { label: 'Yes. Let chaos reign.', cls: 'danger ghost', value: true }]);
       if (!sure) { e.target.checked = true; return; }
-      toast('The Taste Police have left the building. God help you.', 3500);
-    } else toast('🚨 Taste Police on duty.');
+      toast(`The Taste Police have left the building. ${CHIEF} is judging you. Silently. Forever.`, 4500);
+    } else toast(`🚨 Taste Police on duty. ${CHIEF} is pleased.`);
     cmd('police', { on: e.target.checked });
     render.library();
   };
@@ -734,7 +739,7 @@ function bindUI() {
       const artist = prompt('Artist', song.artist); if (artist === null) return;
       await edit({ title, artist });
     } else if (act === 'pardon') { await edit({ verdict: 'pardoned' }); toast('🏛 Full pardon granted. Go forth and slap.'); }
-    else if (act === 'flag') { await edit({ verdict: 'flagged' }); toast('🚩 Reported. The Taste Police thank you for your service.'); }
+    else if (act === 'flag') { await edit({ verdict: 'flagged' }); toast(`🚩 Reported. ${CHIEF} thanks you for your service.`); }
     else if (act === 'clear') { await edit({ verdict: '' }); toast('⚖️ Pardon revoked.'); }
     else if (act === 'delete') { if (confirm('Delete "' + song.title + '" for everyone?')) await edit({ delete: true }); }
     loadLibrary();
