@@ -96,3 +96,7 @@ h3 { margin: 0 0 8px; }
 .badge.kids { color: #fff; background: #b91c1c; font-weight: 700; }
 .badge.prob { color: #1a1a1a; background: var(--accent); font-weight: 700; }
 .list li .t .badge { vertical-align: middle; margin-left: 4px; }
+
+.steps { text-align: left; margin: 6px 0 12px; padding-left: 0; list-style: none; font-size: 14px; }
+.steps li { padding: 5px 0; border-bottom: 1px solid var(--line); }
+.steps li:last-child { border-bottom: none; }
