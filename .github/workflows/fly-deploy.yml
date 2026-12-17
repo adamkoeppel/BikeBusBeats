@@ -37,5 +37,11 @@ jobs:
       - name: Deploy
         run: flyctl deploy --remote-only --ha=false --app "$APP"
 
+      # Fly has no hard spending cap, but it can email the org's admins at 90% and 100% of a monthly
+      # amount. Change the amount with a repository variable FLY_SPEND_ALERT (dollars).
+      - name: Spend alert
+        continue-on-error: true
+        run: flyctl billing alert set "${{ vars.FLY_SPEND_ALERT || '10' }}" && flyctl billing alert
+
       - name: Done
         run: echo "::notice::BBBeats is live at https://$APP.fly.dev"

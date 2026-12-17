@@ -124,7 +124,10 @@ const fileCache = new Map(); // url -> Promise<ArrayBuffer>
 const bufCache = new Map(); // trackId -> Promise<AudioBuffer>
 function fetchFile(url) {
   if (!fileCache.has(url)) {
-    const p = fetch(url).then((r) => { if (!r.ok) throw new Error('download failed'); return r.arrayBuffer(); });
+    const p = fetch(url).then(async (r) => {
+      if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || 'download failed');
+      return r.arrayBuffer();
+    });
     p.catch(() => fileCache.delete(url));
     fileCache.set(url, p);
     while (fileCache.size > 8) fileCache.delete(fileCache.keys().next().value);
@@ -202,7 +205,7 @@ async function applyPlayback() {
   stopSource();
   player.loading = true; render.now();
   let buf;
-  try { buf = await getBuffer(item); } catch { toast('Could not load "' + item.title + '"'); }
+  try { buf = await getBuffer(item); } catch (e) { toast(/🚦/.test(e.message) ? e.message : 'Could not load "' + item.title + '"', 5000); }
   if (player.key !== key) return;
   player.loading = false;
   if (buf) { await ctx.resume(); startSource(buf, p.startAt); }

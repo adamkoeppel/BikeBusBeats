@@ -275,6 +275,42 @@ const commands = {
   calibDone(r) { r.calib = null; },
 };
 
+// ---------- cost protection: data limits ----------
+// Fly.io has no hard spending cap, so the server caps its own data use. Per internet address per
+// hour (generous: a household's phones share one address), plus a whole-server daily ceiling that
+// bounds the bill even if someone hammers the link. Override with env vars if needed.
+const MB = 1e6;
+const LIMITS = {
+  dlPerIpHour: Number(process.env.LIMIT_DL_IP_HOUR_MB || 1500) * MB,
+  ulPerIpHour: Number(process.env.LIMIT_UL_IP_HOUR_MB || 300) * MB,
+  dlPerDay: Number(process.env.LIMIT_DL_DAY_MB || 5000) * MB,
+  ulPerDay: Number(process.env.LIMIT_UL_DAY_MB || 1000) * MB,
+  minFreeDisk: 150 * MB,
+};
+const USAGE_FILE = path.join(DATA, 'usage.json');
+const usage = { ...{ day: '', dl: 0, ul: 0 }, ...readJSON(USAGE_FILE, {}) }; // daily totals survive restarts
+const perIp = new Map(); // ip -> {hour, dl, ul}
+function clientIp(req) {
+  return String(req.headers['fly-client-ip'] || (req.headers['x-forwarded-for'] || '').split(',')[0] || req.socket.remoteAddress || '').trim();
+}
+// Returns '' if allowed (and records the bytes), else a friendly reason.
+function useData(req, kind, bytes) {
+  const day = new Date().toISOString().slice(0, 10), hour = Math.floor(Date.now() / 3.6e6);
+  if (usage.day !== day) Object.assign(usage, { day, dl: 0, ul: 0 });
+  const ip = clientIp(req);
+  let u = perIp.get(ip);
+  if (!u || u.hour !== hour) { perIp.set(ip, (u = { hour, dl: 0, ul: 0 })); if (perIp.size > 5000) for (const [k, v] of perIp) if (v.hour !== hour) perIp.delete(k); }
+  const ipMax = kind === 'dl' ? LIMITS.dlPerIpHour : LIMITS.ulPerIpHour, dayMax = kind === 'dl' ? LIMITS.dlPerDay : LIMITS.ulPerDay;
+  const verb = kind === 'dl' ? 'downloaded' : 'uploaded';
+  if (u[kind] + bytes > ipMax) return `🚦 Whoa there, speed racer. Your connection has ${verb} a lot of music this hour. Try again in a bit.`;
+  if (usage[kind] + bytes > dayMax) return `🚦 BBBeats hit its daily data limit (it protects the server bill). It resets tomorrow.`;
+  u[kind] += bytes; usage[kind] += bytes; writeJSONSoon(USAGE_FILE, usage);
+  return '';
+}
+function diskFree() {
+  try { const s = fs.statfsSync(DATA); return s.bavail * s.bsize; } catch { return Infinity; }
+}
+
 // ---------- HTTP ----------
 const MIME = {
   '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8',
@@ -377,6 +413,11 @@ const server = http.createServer(async (req, res) => {
       let ext = path.extname(name).toLowerCase();
       if (!AUDIO_EXT.has(ext)) return send(res, 415, { error: 'Not an audio file I know: ' + ext });
       if (ext === '.mp4') ext = '.m4a';
+      const incoming = Number(req.headers['content-length']) || 0;
+      if (incoming > MAX_UPLOAD) return send(res, 413, { error: 'That file is too big (80 MB max).' });
+      if (diskFree() - incoming < LIMITS.minFreeDisk) return send(res, 507, { error: '📦 The song library is full. Delete a few songs (✎ → Delete) to make room.' });
+      const why = useData(req, 'ul', incoming);
+      if (why) return send(res, 429, { error: why });
       const buf = await readBody(req, MAX_UPLOAD);
       if (buf.length < 1000) return send(res, 400, { error: 'file is empty' });
       const id = crypto.createHash('sha1').update(buf).digest('hex').slice(0, 16);
@@ -418,8 +459,13 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (p.startsWith('/media/')) {
-      const f = path.basename(p);
-      return serveFile(req, res, path.join(MEDIA, f), { immutable: true });
+      const f = path.join(MEDIA, path.basename(p));
+      let size = 0; try { size = fs.statSync(f).size; } catch {}
+      const rg = /bytes=(\d*)-(\d*)/.exec(req.headers.range || '');
+      const bytes = rg && rg[1] && rg[2] ? Number(rg[2]) - Number(rg[1]) + 1 : size;
+      const why = req.method === 'HEAD' || !size ? '' : useData(req, 'dl', bytes);
+      if (why) return send(res, 429, { error: why });
+      return serveFile(req, res, f, { immutable: true });
     }
 
     // static files
