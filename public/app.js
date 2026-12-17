@@ -30,6 +30,14 @@ async function cmd(action, data = {}) {
   return r.json().catch(() => ({}));
 }
 
+// ===================================================================== diagnostics
+// A rolling log of what this phone's sync engine sees, for the "Copy sync report" button.
+const diagLog = [], stats = { stalls: 0, stallMs: 0, lastNow: 0, lastCt: 0 };
+function logEv(type, data) {
+  diagLog.push(`${(performance.now() / 1000).toFixed(1)}s ${type}${data ? ' ' + JSON.stringify(data) : ''}`);
+  if (diagLog.length > 120) diagLog.shift();
+}
+
 // ===================================================================== clock sync
 // serverNow() ≈ the server's clock, in ms. Best-of-N round trips (lowest RTT wins).
 const clock = { offset: 0, rtt: Infinity, samples: [], ok: false };
@@ -48,6 +56,7 @@ async function syncClock(n = 6) {
   clock.samples = clock.samples.filter((s) => s.at > cutoff).slice(-40);
   if (!clock.samples.length) return;
   const best = clock.samples.reduce((a, b) => (b.rtt < a.rtt ? b : a));
+  if (clock.ok && Math.abs(best.off - clock.offset) > 20) logEv('clock-shift', { by: Math.round(best.off - clock.offset), rtt: Math.round(best.rtt) });
   clock.offset = best.off; clock.rtt = best.rtt; clock.ok = true;
 }
 const serverNow = () => performance.now() + clock.offset;
@@ -59,6 +68,8 @@ function audioCtx() {
     const AC = window.AudioContext || window.webkitAudioContext;
     ctx = new AC({ latencyHint: 'playback' });
     master = ctx.createGain(); master.connect(ctx.destination);
+    logEv('audio-start', { rate: ctx.sampleRate, base: ctx.baseLatency, out: ctx.outputLatency });
+    ctx.onstatechange = () => logEv('audio-state', { state: ctx.state });
   }
   return ctx;
 }
@@ -95,6 +106,13 @@ const mSamples = [], lSamples = [];
 function sampleCtxOffset() {
   if (!ctx || ctx.state !== 'running') return;
   const now = performance.now(), ct = ctx.currentTime;
+  // Stall detector: the audio clock should advance as fast as real time. If it falls behind by more
+  // than ~60 ms between samples (chunking is up to ~40 ms), the phone's audio briefly stopped.
+  if (stats.lastNow && now - stats.lastNow < 1000) {
+    const lost = (now - stats.lastNow) - (ct - stats.lastCt) * 1000;
+    if (lost > 60) { stats.stalls++; stats.stallMs += lost; logEv('audio-stall', { ms: Math.round(lost) }); }
+  }
+  stats.lastNow = now; stats.lastCt = ct;
   mSamples.push({ m: now - ct * 1000, at: now });
   while (mSamples.length && mSamples[0].at < now - 8000) mSamples.shift();
   const ts = ctx.getOutputTimestamp ? ctx.getOutputTimestamp() : null;
@@ -182,12 +200,14 @@ function driftCheck() {
   if (!player.src) return;
   if ((me().trim || 0) !== player.trim) { stopSource(); return startSource(player.buf, player.startAt); } // delay changed: apply now
   const c = ctx.currentTime;
+  // Safety net: a song scheduled absurdly far ahead (bad clock at start time) would never play.
+  if (player.aC > c + 3 && clock.ok) { logEv('reschedule', { ahead: Math.round(player.aC - c) }); stopSource(); return startSource(player.buf, player.startAt); }
   if (c < player.aC + 0.1) return;
   const expected = (c * 1000 + getK() - player.startAt) / 1000;
   const err = (posAt(c) - expected) * 1000; // + means we're ahead
   player.err = err;
   const a = Math.abs(err);
-  if (a > 120 && ++player.strikes >= 2) { player.jumps++; stopSource(); return startSource(player.buf, player.startAt); }
+  if (a > 120 && ++player.strikes >= 2) { player.jumps++; logEv('jump', { err: Math.round(err) }); stopSource(); return startSource(player.buf, player.startAt); }
   if (a <= 120) player.strikes = 0;
   if (a > 8) setRate(err > 0 ? 0.995 : 1.005); // drift back gently
   else if (a < 3) setRate(1);
@@ -199,6 +219,8 @@ async function applyPlayback() {
   const item = state.queue[p.index];
   const active = me().enabled && !state.calib && !state.test && p.status === 'playing' && item;
   if (!active) { stopSource(); player.key = null; player.loading = false; render.now(); return; }
+  // Never schedule before we know the server's clock: with no clock the song lands at a nonsense time.
+  if (!clock.ok) { logEv('wait-clock'); return; }
   const key = item.uid + '@' + p.startAt;
   if (player.key === key) return;
   player.key = key;
@@ -713,7 +735,7 @@ async function join() {
   history.replaceState(null, '', '#' + room);
   $('#join').classList.add('hidden'); $('#app').classList.remove('hidden');
   joined = true;
-  syncClock(10).then(() => render.header());
+  syncClock(10).then(() => { render.header(); player.key = null; applyPlayback(); });
   connect();
   loadLibrary();
 }
@@ -824,6 +846,11 @@ function bindUI() {
     trimDelta(b.parentElement.dataset.dev, Number(b.dataset.d));
   });
   $('#devList').addEventListener('click', (e) => { const f = e.target.closest('[data-forget]'); if (f) cmd('forget', { id: f.dataset.forget }); });
+  $('#reportBtn').onclick = async () => {
+    const txt = syncReport();
+    try { await navigator.clipboard.writeText(txt); toast('🐞 Sync report copied. Paste it to your favorite AI.', 3500); }
+    catch { $('#reportBox').value = txt; $('#reportBox').classList.remove('hidden'); $('#reportBox').select(); toast('Copy the text in the box below'); }
+  };
   $('#testBtn').onclick = () => { unlockAudio(); cmd('test', { on: !state?.test }); };
   $('#calibBtn').onclick = () => {
     unlockAudio();
@@ -837,6 +864,7 @@ function bindUI() {
   };
 
   document.addEventListener('visibilitychange', () => {
+    logEv('visibility', { v: document.visibilityState });
     if (document.visibilityState !== 'visible' || !joined) return;
     keepScreenOn(); ctx?.resume(); mSamples.length = 0; lSamples.length = 0;
     syncClock(6).then(() => { player.key = null; applyPlayback(); });
@@ -885,6 +913,25 @@ function pocketBind() {
   $('#pocketBtn').onclick = () => { unlockAudio(); pocketOn(); };
 }
 
+// ---- sync report: everything I need to debug a misbehaving phone, as text to paste
+function syncReport() {
+  const m = me(), ts = ctx?.getOutputTimestamp?.();
+  const lines = [
+    `BBBeats sync report · ${new Date().toISOString()}`,
+    `device: ${navigator.userAgent}`,
+    `speaker: ${m.name} · enabled ${m.enabled} · delay ${m.trim} ms`,
+    `audio: state ${ctx?.state} · rate ${ctx?.sampleRate} · base ${ctx?.baseLatency} · out ${ctx?.outputLatency} · session ${navigator.audioSession?.type ?? 'n/a'} · keepAlive ${keepAlive ? (keepAlive.paused ? 'paused' : 'playing') : 'none'}`,
+    `outputTimestamp: ${ts ? `ctx ${ts.contextTime?.toFixed(3)} perf ${ts.performanceTime?.toFixed(1)} (now ctx ${ctx.currentTime.toFixed(3)} perf ${performance.now().toFixed(1)})` : 'n/a'}`,
+    `mapping: M ${mSamples.length ? Math.round(Math.min(...mSamples.map((s) => s.m))) : '-'} (${mSamples.length} samples) · L ${Math.round(median(lSamples))} ms (min ${Math.round(Math.min(...lSamples))}, max ${Math.round(Math.max(...lSamples))}) · K ${ctx ? Math.round(getK()) : '-'}`,
+    `clock: offset ${Math.round(clock.offset)} · rtt ${Math.round(clock.rtt)} ms · ${clock.samples.length} samples`,
+    `player: ${player.src ? 'playing' : 'idle'} · err ${Math.round(player.err)} ms · rate ${player.rate} · jumps ${player.jumps} · stalls ${stats.stalls} (${Math.round(stats.stallMs)} ms total) · loading ${player.loading}`,
+    `room: ${state?.room} · status ${state?.playback.status} · phones ${state?.devices.filter((d) => d.online).length}`,
+    `pocket ${pocket.on} · visible ${document.visibilityState} · wakeLock ${wakeLock ? !wakeLock.released : false}`,
+    '--- recent events ---', ...diagLog.slice(-60),
+  ];
+  return lines.join('\n');
+}
+
 // ---- loops
 setInterval(() => { if (joined && !state?.calib) syncClock(3).then(() => render.header()); }, 20000);
 setInterval(() => { if (joined && ctx) { driftCheck(); render.now(); } }, 500);
@@ -893,7 +940,7 @@ setInterval(() => { if (joined) render.progress(); }, 250);
 setInterval(() => {
   if (!joined || !ctx) return;
   const m = me();
-  $('#diag').textContent = `Network ±${Math.round(clock.rtt / 2)} ms · output buffer ${Math.round(((ctx.baseLatency || 0) + (ctx.outputLatency || 0)) * 1000)} ms · drift ${player.src ? Math.round(player.err) + ' ms' : '—'}${player.rate !== 1 ? ' (easing)' : ''} · jumps ${player.jumps} · delay ${m.trim} ms`;
+  $('#diag').textContent = `Network ±${Math.round(clock.rtt / 2)} ms · output buffer ${Math.round(((ctx.baseLatency || 0) + (ctx.outputLatency || 0)) * 1000)} ms · drift ${player.src ? Math.round(player.err) + ' ms' : '—'}${player.rate !== 1 ? ' (easing)' : ''} · jumps ${player.jumps} · stalls ${stats.stalls} · delay ${m.trim} ms`;
 }, 1000);
 
 bindUI();
